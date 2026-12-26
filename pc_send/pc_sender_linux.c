@@ -10,12 +10,14 @@
 #include <poll.h>
 #include <pthread.h>
 #include <pulse/pulseaudio.h>
+#include <pwd.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -67,6 +69,55 @@ static atomic_bool g_pa_ready = false;
 static char g_cached_ip[64] = {0};
 static char g_cache_path[512] = {0};
 static char g_hostname[64] = "linux-pc";
+
+static void configure_sudo_pulse_environment(void) {
+    if (geteuid() != 0) return;
+
+    const char* sudo_uid = getenv("SUDO_UID");
+    if (!sudo_uid || !sudo_uid[0]) return;
+
+    char* end = NULL;
+    errno = 0;
+    unsigned long uid = strtoul(sudo_uid, &end, 10);
+    if (errno != 0 || end == sudo_uid || *end != '\0') return;
+
+    struct passwd* user = getpwuid((uid_t)uid);
+    if (!user || !user->pw_dir || !user->pw_dir[0]) return;
+
+    char runtime_dir[128];
+    char socket_path[192];
+    snprintf(runtime_dir, sizeof(runtime_dir), "/run/user/%lu", uid);
+    snprintf(socket_path, sizeof(socket_path), "%s/pulse/native", runtime_dir);
+
+    const char* pulse_server = getenv("PULSE_SERVER");
+    if ((!pulse_server || !pulse_server[0]) && access(socket_path, F_OK) == 0) {
+        char server[224];
+        snprintf(server, sizeof(server), "unix:%s", socket_path);
+        if (setenv("PULSE_SERVER", server, 1) == 0) {
+            fprintf(stdout, "[sender] sudo: usando PulseAudio de %s\n", user->pw_name);
+        }
+    }
+
+    const char* pulse_cookie = getenv("PULSE_COOKIE");
+    if (!pulse_cookie || !pulse_cookie[0]) {
+        char cookie_path[512];
+        snprintf(cookie_path, sizeof(cookie_path), "%s/.config/pulse/cookie", user->pw_dir);
+        if (access(cookie_path, R_OK) == 0) {
+            (void)setenv("PULSE_COOKIE", cookie_path, 1);
+        }
+    }
+}
+
+static void request_audio_priority(void) {
+    if (setpriority(PRIO_PROCESS, 0, -5) == 0) {
+        fprintf(stdout, "[sender] Prioridad de audio elevada (nice -5).\n");
+    } else if (errno == EACCES || errno == EPERM) {
+        fprintf(stdout, "[sender] Sin permiso para elevar prioridad; continúa con prioridad normal (ejecuta con sudo).\n");
+    } else {
+        fprintf(stderr, "[sender] No se pudo elevar prioridad: %s\n", strerror(errno));
+    }
+    fflush(stdout);
+}
 
 static uint64_t now_us(void) {
     struct timespec ts;
@@ -849,6 +900,9 @@ int main(int argc, char* argv[]) {
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
     signal(SIGPIPE, SIG_IGN);
+
+    configure_sudo_pulse_environment();
+    request_audio_priority();
 
     if (gethostname(g_hostname, sizeof(g_hostname) - 1U) != 0) {
         strcpy(g_hostname, "linux-pc");
