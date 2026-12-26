@@ -1,0 +1,13 @@
+[Unit]
+Description=RPi Hi-Fi PC Audio Sender Daemon (PipeWire/PulseAudio)
+After=pipewire-pulse.service pulseaudio.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/rpi_streamer_linux
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

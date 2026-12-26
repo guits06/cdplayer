@@ -1,19 +1,25 @@
-CXX ?= g++
-CXXFLAGS ?= -O3 -Wall -Wextra -std=c++17 -pthread
-LIBS = -lpulse -lpulse-simple
+CC ?= gcc
+WINCC ?= x86_64-w64-mingw32-gcc
+WINDRES ?= x86_64-w64-mingw32-windres
 
-TARGET = rpi_streamer_linux
+CFLAGS ?= -O3 -Wall -Wextra -std=c11 -pthread -I.
+LINUX_LIBS = -lpulse -lm -pthread
+WIN_LIBS = -lws2_32 -lole32 -lwinmm -luuid -ladvapi32 -lm
 
-all: $(TARGET)
+LINUX_TARGET = rpi_streamer_linux
+WIN_TARGET = rpi_streamer_windows.exe
 
-$(TARGET): rpi_streamer_linux.cpp
-	$(CXX) $(CXXFLAGS) rpi_streamer_linux.cpp -o $(TARGET) $(LIBS)
+all: $(LINUX_TARGET)
 
-# Cross-compile for Windows using mingw-w64 if installed
-windows: rpi_streamer_windows.cpp
-	x86_64-w64-mingw32-g++ -O3 -std=c++17 rpi_streamer_windows.cpp -o rpi_streamer_windows.exe -lws2_32 -lole32 -lksuser
+$(LINUX_TARGET): pc_sender_linux.c pc_protocol.h
+	$(CC) $(CFLAGS) -s pc_sender_linux.c -o $(LINUX_TARGET) $(LINUX_LIBS)
+
+windows: pc_sender_windows.c pc_protocol.h app.rc app.manifest
+	$(WINDRES) app.rc -O coff -o app.res.o
+	$(WINCC) -O3 -Wall -Wextra -std=c11 -static -s -I. pc_sender_windows.c app.res.o -o $(WIN_TARGET) $(WIN_LIBS)
+	rm -f app.res.o
 
 clean:
-	rm -f $(TARGET) rpi_streamer_windows.exe
+	rm -f $(LINUX_TARGET) $(WIN_TARGET) app.res.o
 
 .PHONY: all windows clean

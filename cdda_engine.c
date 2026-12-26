@@ -187,31 +187,36 @@ static int ring_fill_percentage(RingBuffer* rb) {
 
 static int set_hardware_speed(int fd, int speed) {
     if (fd < 0) return -1;
+    if (speed <= 0) speed = 2;
     // Always keep manual tray door unlocked so hardware eject button works
     ioctl(fd, CDROM_LOCKDOOR, 0);
-    // Standard Linux CD-ROM ioctl (speed in units of 150 KB/s: 2 = 300 KB/s / ~450 RPM)
+    // Standard Linux CD-ROM ioctl (do NOT send SCSI 0xB6 SET STREAMING: wedges Initio 13fd:0840 USB-SATA bridge)
     return ioctl(fd, CDROM_SELECT_SPEED, speed);
 }
 
 static bool is_disc_removed_fd(int fd) {
     if (fd < 0) return true;
-    // Require 3 consecutive confirmations 50ms apart to eliminate transient USB-SATA bridge glitches
-    for (int retry = 0; retry < 3; retry++) {
+    // Require 5 consecutive confirmations 80ms apart to eliminate transient USB-SATA bridge glitches
+    for (int retry = 0; retry < 5; retry++) {
         pthread_mutex_lock(&g_engine.io_mutex);
         int st = ioctl(fd, CDROM_DRIVE_STATUS, 0);
         int err = errno;
         pthread_mutex_unlock(&g_engine.io_mutex);
+
+        if (st == CDS_DRIVE_NOT_READY) {
+            return false; // Drive is spinning up or busy
+        }
 
         bool removed = (st == CDS_NO_DISC || st == CDS_TRAY_OPEN ||
                         (st < 0 && (err == ENODEV || err == ENOMEDIUM || err == EBADF)));
         if (!removed) {
             return false; // Disc is present or drive is busy/ready
         }
-        if (retry < 2) {
-            usleep(50000); // 50ms debounce delay
+        if (retry < 4) {
+            usleep(80000); // 80ms debounce delay
         }
     }
-    return true; // Confirmed removed 3 consecutive times across 100ms
+    return true; // Confirmed removed 5 consecutive times
 }
 
 // Read raw CDDA sectors via Linux ioctl CDROMREADAUDIO or SCSI MMC-3 fallback
@@ -352,13 +357,14 @@ static int read_disc_info_fd(int fd, CDDiscInfo* out_info) {
         return -2;
     }
 
-    out_info->first_track = th.cdth_trk0;
-    out_info->last_track = th.cdth_trk1;
-    int count = th.cdth_trk1 - th.cdth_trk0 + 1;
-    if (count > MAX_TRACKS) count = MAX_TRACKS;
-    out_info->track_count = count;
+    int raw_count = th.cdth_trk1 - th.cdth_trk0 + 1;
+    if (raw_count <= 0) return 0;
+    if (raw_count > MAX_TRACKS) raw_count = MAX_TRACKS;
 
-    for (int i = 0; i < count; i++) {
+    int audio_count = 0;
+    int first_trailing_data_lba = -1;
+
+    for (int i = 0; i < raw_count; i++) {
         int trk_num = th.cdth_trk0 + i;
         struct cdrom_tocentry te;
         memset(&te, 0, sizeof(te));
@@ -366,25 +372,63 @@ static int read_disc_info_fd(int fd, CDDiscInfo* out_info) {
         te.cdte_format = CDROM_LBA;
 
         if (ioctl(fd, CDROMREADTOCENTRY, &te) == 0) {
-            out_info->tracks[i].track_num = trk_num;
-            out_info->tracks[i].start_lba = te.cdte_addr.lba;
-            snprintf(out_info->tracks[i].title, sizeof(out_info->tracks[i].title), "Pista %d", trk_num);
+            if (te.cdte_ctrl & CDROM_DATA_TRACK) {
+                if (audio_count > 0 && first_trailing_data_lba < 0) {
+                    first_trailing_data_lba = te.cdte_addr.lba;
+                    break;
+                }
+                continue; // Skip leading data track (Mixed-Mode CD)
+            }
+
+            if (audio_count == 0) {
+                out_info->first_track = trk_num;
+            } else if (trk_num != out_info->first_track + audio_count) {
+                break; // Enforce contiguous audio track numbering
+            }
+
+            out_info->tracks[audio_count].track_num = trk_num;
+            out_info->tracks[audio_count].start_lba = te.cdte_addr.lba;
+            snprintf(out_info->tracks[audio_count].title,
+                     sizeof(out_info->tracks[audio_count].title),
+                     "Pista %d", trk_num);
+            out_info->last_track = trk_num;
+            audio_count++;
         }
     }
 
-    struct cdrom_tocentry te_leadout;
-    memset(&te_leadout, 0, sizeof(te_leadout));
-    te_leadout.cdte_track = CDROM_LEADOUT;
-    te_leadout.cdte_format = CDROM_LBA;
-
-    if (ioctl(fd, CDROMREADTOCENTRY, &te_leadout) == 0) {
-        out_info->leadout_lba = te_leadout.cdte_addr.lba;
-    } else {
-        out_info->leadout_lba = out_info->tracks[count - 1].start_lba + 15000;
+    out_info->track_count = audio_count;
+    if (audio_count == 0) {
+        return 0;
     }
 
-    for (int i = 0; i < count; i++) {
-        int next_lba = (i + 1 < count) ? out_info->tracks[i + 1].start_lba : out_info->leadout_lba;
+    if (first_trailing_data_lba > 0) {
+        struct cdrom_multisession ms;
+        memset(&ms, 0, sizeof(ms));
+        ms.addr_format = CDROM_LBA;
+        if (ioctl(fd, CDROMMULTISESSION, &ms) == 0 &&
+            ms.xa_flag != 0 &&
+            ms.addr.lba == first_trailing_data_lba &&
+            first_trailing_data_lba > 11400) {
+            // Enhanced CD (CD-Extra) Blue Book gap: 150s (11400 sectors) lead-out + lead-in before session 2
+            out_info->leadout_lba = first_trailing_data_lba - 11400;
+        } else {
+            out_info->leadout_lba = first_trailing_data_lba;
+        }
+    } else {
+        struct cdrom_tocentry te_leadout;
+        memset(&te_leadout, 0, sizeof(te_leadout));
+        te_leadout.cdte_track = CDROM_LEADOUT;
+        te_leadout.cdte_format = CDROM_LBA;
+
+        if (ioctl(fd, CDROMREADTOCENTRY, &te_leadout) == 0) {
+            out_info->leadout_lba = te_leadout.cdte_addr.lba;
+        } else {
+            out_info->leadout_lba = out_info->tracks[audio_count - 1].start_lba + 15000;
+        }
+    }
+
+    for (int i = 0; i < audio_count; i++) {
+        int next_lba = (i + 1 < audio_count) ? out_info->tracks[i + 1].start_lba : out_info->leadout_lba;
         int sectors = next_lba - out_info->tracks[i].start_lba;
         if (sectors < 75) sectors = 75;
         out_info->tracks[i].total_sectors = sectors;
@@ -394,7 +438,7 @@ static int read_disc_info_fd(int fd, CDDiscInfo* out_info) {
     // Read native CD-TEXT from Lead-In if present (< 10ms)
     read_cdtext_fd(fd, out_info);
 
-    return count;
+    return audio_count;
 }
 
 // Helper to open the CD device with automatic dynamic discovery across nodes
@@ -485,6 +529,7 @@ static void* reader_thread_func(void* arg) {
     uint8_t batch_buf[READ_BATCH_BYTES];
     int fd = g_engine.cd_fd;
     int consecutive_sector_failures = 0;
+    bool refill_hold = false;
 
     while (!g_engine.stop_requested) {
         // Gapless track boundary check
@@ -505,9 +550,23 @@ static void* reader_thread_func(void* arg) {
             }
         }
 
-        // Throttle reading if ring buffer is more than 85% full to conserve drive power and prevent noise
-        if (ring_fill_percentage(&g_engine.ring) > 85) {
-            usleep(25000); // 25ms
+        int fill_pct = ring_fill_percentage(&g_engine.ring);
+
+        // While paused and >=10% (~10s) is buffered, stay completely idle so the drive spins down
+        if (g_engine.pause_requested && fill_pct >= 10) {
+            usleep(100000); // 100ms
+            continue;
+        }
+
+        // Refill hysteresis: fill to 85% (~85s), then stop issuing SCSI reads until
+        // buffer drains to 20% (~20s left) so the drive firmware naturally spins down (~65s quiet per cycle)
+        if (fill_pct >= 85) {
+            refill_hold = true;
+        } else if (fill_pct <= 20) {
+            refill_hold = false;
+        }
+        if (refill_hold) {
+            usleep(100000); // 100ms
             continue;
         }
 
@@ -517,19 +576,65 @@ static void* reader_thread_func(void* arg) {
 
         int sectors_read = read_cdda_sectors(fd, g_engine.current_read_lba, to_read, batch_buf);
         if (sectors_read <= 0) {
+            int read_errno = errno;
+
+            // Wait if drive is spinning up / transitioning (CDS_DRIVE_NOT_READY)
+            for (int w = 0; w < 20 && !g_engine.stop_requested; w++) {
+                pthread_mutex_lock(&g_engine.io_mutex);
+                int drv_st = ioctl(fd, CDROM_DRIVE_STATUS, 0);
+                pthread_mutex_unlock(&g_engine.io_mutex);
+                if (drv_st != CDS_DRIVE_NOT_READY) {
+                    break;
+                }
+                usleep(100000); // 100ms slice (up to 2s max)
+            }
+
             // Fallback to single-sector retry for scratched/damaged sectors
             bool recovered = false;
-            for (int r = 0; r < 3 && !g_engine.stop_requested; r++) {
-                usleep(15000);
+            for (int r = 0; r < 6 && !g_engine.stop_requested; r++) {
+                usleep(80000);
                 sectors_read = read_cdda_sectors(fd, g_engine.current_read_lba, 1, batch_buf);
                 if (sectors_read > 0) {
                     recovered = true;
                     break;
                 }
+                read_errno = errno;
             }
 
             if (!recovered) {
+                fprintf(stderr, "[cdda_engine] Read failed at LBA %d (errno=%d: %s), checking drive status...\n",
+                        g_engine.current_read_lba, read_errno, strerror(read_errno));
+                fflush(stderr);
+
+                pthread_mutex_lock(&g_engine.io_mutex);
+                int st = ioctl(fd, CDROM_DRIVE_STATUS, 0);
+                int err = errno;
+                pthread_mutex_unlock(&g_engine.io_mutex);
+
                 if (is_disc_removed_fd(fd)) {
+                    if (st < 0 && (err == ENODEV || err == EIO || err == EBADF)) {
+                        pthread_mutex_lock(&g_engine.state_mutex);
+                        char dev_copy[256];
+                        snprintf(dev_copy, sizeof(dev_copy), "%s", g_engine.device_path);
+                        int new_fd = open_cd_device_with_fallback(dev_copy);
+                        if (new_fd >= 0) {
+                            pthread_mutex_lock(&g_engine.io_mutex);
+                            close(fd);
+                            fd = new_fd;
+                            g_engine.cd_fd = new_fd;
+                            set_hardware_speed(fd, g_engine.speed_x);
+                            pthread_mutex_unlock(&g_engine.io_mutex);
+                            pthread_mutex_unlock(&g_engine.state_mutex);
+                            fprintf(stderr, "[cdda_engine] Reopened CD device successfully after transient error (errno=%d)\n", err);
+                            fflush(stderr);
+                            continue;
+                        }
+                        pthread_mutex_unlock(&g_engine.state_mutex);
+                    }
+
+                    fprintf(stderr, "[cdda_engine] Disc confirmed removed (status=%d, errno=%d)\n", st, err);
+                    fflush(stderr);
+
                     pthread_mutex_lock(&g_engine.state_mutex);
                     snprintf(g_engine.error_msg, sizeof(g_engine.error_msg), "Disco expulsado");
                     g_engine.state = -2;
@@ -577,6 +682,8 @@ static void* player_thread_func(void* arg) {
     const char* dev_name = (g_engine.alsa_device[0] != '\0') ? g_engine.alsa_device : "default";
 
     if ((err = snd_pcm_open(&pcm, dev_name, SND_PCM_STREAM_PLAYBACK, 0)) < 0) {
+        fprintf(stderr, "[cdda_engine] snd_pcm_open('%s') failed: %s (%d)\n", dev_name, snd_strerror(err), err);
+        fflush(stderr);
         pthread_mutex_lock(&g_engine.state_mutex);
         if (err == -ENOENT || err == -ENODEV || err == -EBUSY) {
             snprintf(g_engine.error_msg, sizeof(g_engine.error_msg),
@@ -604,10 +711,16 @@ static void* player_thread_func(void* arg) {
     if (snd_pcm_hw_params_set_format(pcm, hw_params, SND_PCM_FORMAT_S16_LE) < 0) {
         // Fallback: S32_LE (supported by high-end DACs like SMSL SU-1)
         if (snd_pcm_hw_params_set_format(pcm, hw_params, SND_PCM_FORMAT_S32_LE) < 0) {
+            fprintf(stderr, "[cdda_engine] No compatible ALSA audio format for '%s'\n", dev_name);
+            fflush(stderr);
             pthread_mutex_lock(&g_engine.state_mutex);
             snprintf(g_engine.error_msg, sizeof(g_engine.error_msg), "No compatible ALSA audio format");
             g_engine.state = -1;
             pthread_mutex_unlock(&g_engine.state_mutex);
+            pthread_mutex_lock(&g_engine.ring.mutex);
+            g_engine.stop_requested = true;
+            pthread_cond_broadcast(&g_engine.ring.not_full);
+            pthread_mutex_unlock(&g_engine.ring.mutex);
             snd_pcm_close(pcm);
             return NULL;
         }
@@ -625,10 +738,16 @@ static void* player_thread_func(void* arg) {
     snd_pcm_hw_params_set_period_size_near(pcm, hw_params, &period_frames, 0);
 
     if ((err = snd_pcm_hw_params(pcm, hw_params)) < 0) {
+        fprintf(stderr, "[cdda_engine] ALSA hw_params error for '%s': %s\n", dev_name, snd_strerror(err));
+        fflush(stderr);
         pthread_mutex_lock(&g_engine.state_mutex);
         snprintf(g_engine.error_msg, sizeof(g_engine.error_msg), "ALSA hw_params error: %s", snd_strerror(err));
         g_engine.state = -1;
         pthread_mutex_unlock(&g_engine.state_mutex);
+        pthread_mutex_lock(&g_engine.ring.mutex);
+        g_engine.stop_requested = true;
+        pthread_cond_broadcast(&g_engine.ring.not_full);
+        pthread_mutex_unlock(&g_engine.ring.mutex);
         snd_pcm_close(pcm);
         return NULL;
     }
@@ -653,15 +772,21 @@ static void* player_thread_func(void* arg) {
             }
             int pause_ticks = 0;
             while (g_engine.pause_requested && !g_engine.stop_requested) {
-                if (++pause_ticks >= 10) { // Check physical eject every ~500ms while paused
+                if (++pause_ticks >= 100) { // Check physical eject every ~5000ms while paused
                     pause_ticks = 0;
-                    if (is_disc_removed_fd(g_engine.cd_fd)) {
+                    pthread_mutex_lock(&g_engine.state_mutex);
+                    int chk_fd = g_engine.cd_fd;
+                    pthread_mutex_unlock(&g_engine.state_mutex);
+                    if (is_disc_removed_fd(chk_fd)) {
                         pthread_mutex_lock(&g_engine.state_mutex);
-                        snprintf(g_engine.error_msg, sizeof(g_engine.error_msg), "Disco expulsado");
-                        g_engine.state = -2;
+                        if (g_engine.cd_fd == chk_fd) {
+                            snprintf(g_engine.error_msg, sizeof(g_engine.error_msg), "Disco expulsado");
+                            g_engine.state = -2;
+                            pthread_mutex_unlock(&g_engine.state_mutex);
+                            g_engine.stop_requested = true;
+                            break;
+                        }
                         pthread_mutex_unlock(&g_engine.state_mutex);
-                        g_engine.stop_requested = true;
-                        break;
                     }
                 }
                 usleep(50000);
@@ -674,16 +799,22 @@ static void* player_thread_func(void* arg) {
             }
         }
 
-        // If reader finished (ring.eof) and we are draining the last ~46s of RAM buffer, check physical eject
-        if (g_engine.ring.eof && ++eof_check_counter >= 20) {
+        // If reader finished (ring.eof) and we are draining the RAM buffer, check physical eject (~every 3s)
+        if (g_engine.ring.eof && ++eof_check_counter >= 130) {
             eof_check_counter = 0;
-            if (is_disc_removed_fd(g_engine.cd_fd)) {
+            pthread_mutex_lock(&g_engine.state_mutex);
+            int chk_fd = g_engine.cd_fd;
+            pthread_mutex_unlock(&g_engine.state_mutex);
+            if (is_disc_removed_fd(chk_fd)) {
                 pthread_mutex_lock(&g_engine.state_mutex);
-                snprintf(g_engine.error_msg, sizeof(g_engine.error_msg), "Disco expulsado");
-                g_engine.state = -2;
+                if (g_engine.cd_fd == chk_fd) {
+                    snprintf(g_engine.error_msg, sizeof(g_engine.error_msg), "Disco expulsado");
+                    g_engine.state = -2;
+                    pthread_mutex_unlock(&g_engine.state_mutex);
+                    g_engine.stop_requested = true;
+                    break;
+                }
                 pthread_mutex_unlock(&g_engine.state_mutex);
-                g_engine.stop_requested = true;
-                break;
             }
         }
 
@@ -933,6 +1064,7 @@ int cdda_play(int track, double seek_sec, const char* alsa_device) {
     }
 
     // Keep spindle motor spinning: reuse open cd_fd if already valid
+    bool freshly_opened = false;
     if (g_engine.cd_fd < 0) {
         int fd = open_cd_device_with_fallback(g_engine.device_path);
         if (fd < 0) {
@@ -943,13 +1075,14 @@ int cdda_play(int track, double seek_sec, const char* alsa_device) {
             return -2;
         }
         g_engine.cd_fd = fd;
+        freshly_opened = true;
     }
 
     pthread_mutex_lock(&g_engine.io_mutex);
     set_hardware_speed(g_engine.cd_fd, g_engine.speed_x);
 
-    // If TOC is not yet loaded, read it
-    if (g_engine.disc_info.track_count <= 0) {
+    // If TOC is not yet loaded or drive was freshly opened, read it
+    if (freshly_opened || g_engine.disc_info.track_count <= 0) {
         read_disc_info_fd(g_engine.cd_fd, &g_engine.disc_info);
     }
     pthread_mutex_unlock(&g_engine.io_mutex);
@@ -1023,6 +1156,7 @@ int cdda_stop(void) {
         close(g_engine.cd_fd);
         g_engine.cd_fd = -1;
     }
+    memset(&g_engine.disc_info, 0, sizeof(g_engine.disc_info));
     g_engine.state = 0; // Idle
     pthread_mutex_unlock(&g_engine.state_mutex);
     pthread_mutex_unlock(&g_engine.lifecycle_mutex);

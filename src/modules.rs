@@ -1,3 +1,5 @@
+use crate::bluetooth::BluetoothController;
+use crate::hardware::{kill_children_blocking, spawn_stderr_logger};
 use crate::playback::stop_playback_unsafe;
 use crate::state::{ModuleInfo, ModuleUiConfig, ModuleUiData, ModuleWebConfig, PlayerState};
 use serde::{Deserialize, Serialize};
@@ -5,7 +7,9 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock as StdRwLock};
+use std::time::Duration;
 use tokio::sync::RwLock as TokioRwLock;
 
 pub const MODULES_CONFIG_FILE: &str = "/etc/cdplayer_modules.json";
@@ -39,6 +43,7 @@ pub struct ModuleManager {
     manifests: Arc<StdRwLock<HashMap<String, ModuleInfo>>>,
     enabled_modules: Arc<StdRwLock<HashSet<String>>>,
     study_stream_child: Arc<Mutex<Option<Child>>>,
+    study_session: Arc<AtomicU64>,
 }
 
 impl ModuleManager {
@@ -67,6 +72,7 @@ impl ModuleManager {
             manifests: Arc::new(StdRwLock::new(HashMap::new())),
             enabled_modules: Arc::new(StdRwLock::new(enabled)),
             study_stream_child: Arc::new(Mutex::new(None)),
+            study_session: Arc::new(AtomicU64::new(0)),
         };
 
         mgr.discover_modules_sync();
@@ -256,38 +262,73 @@ impl ModuleManager {
     }
 
     // --- Study Mode Native Backend ---
-    pub fn stop_study_stream(&self, state: Arc<TokioRwLock<PlayerState>>) {
-        let mut lock = self.study_stream_child.lock().unwrap();
-        if let Some(mut child) = lock.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+    pub async fn stop_study_stream(&self, state: Arc<TokioRwLock<PlayerState>>) -> bool {
+        self.study_session.fetch_add(1, Ordering::SeqCst);
 
-        let _ = Command::new("pkill")
-            .args(["-f", "ffmpeg.*rFZHOHl-L8A"])
-            .output();
-        let _ = Command::new("pkill")
-            .args(["-f", "ffmpeg.*nMfPqeZjc2c"])
-            .output();
-        let _ = Command::new("pkill")
-            .args(["-f", "ffmpeg.*googlevideo"])
-            .output();
+        let child_opt = {
+            let mut lock = self.study_stream_child.lock().unwrap();
+            lock.take()
+        };
+        let had_child = child_opt.is_some();
 
-        let s_clone = state.clone();
-        tokio::spawn(async move {
-            let mut s = s_clone.write().await;
+        let was_flag = {
+            let mut s = state.write().await;
+            let active = s.study_lofi_active || s.study_whitenoise_active;
             s.study_lofi_active = false;
             s.study_whitenoise_active = false;
-        });
+            active
+        };
+
+        if let Some(child) = child_opt {
+            kill_children_blocking(vec![child]).await;
+        }
+
+        let was_active = had_child || was_flag;
+        if was_active {
+            let _ = tokio::task::spawn_blocking(|| {
+                let _ = Command::new("pkill")
+                    .args(["-f", "ffmpeg.*rFZHOHl-L8A"])
+                    .output();
+                let _ = Command::new("pkill")
+                    .args(["-f", "ffmpeg.*nMfPqeZjc2c"])
+                    .output();
+                let _ = Command::new("pkill")
+                    .args(["-f", "ffmpeg.*googlevideo"])
+                    .output();
+            })
+            .await;
+        }
+
+        was_active
     }
 
     pub async fn start_study_stream(
         &self,
         audio_type: &str,
         state: Arc<TokioRwLock<PlayerState>>,
+        bluetooth: Arc<BluetoothController>,
     ) -> bool {
-        self.stop_study_stream(state.clone());
+        self.stop_study_stream(state.clone()).await;
+
+        let bt_active = { state.read().await.bluetooth_active };
+        if bt_active {
+            bluetooth.disable().await;
+        }
+
         stop_playback_unsafe(state.clone()).await;
+
+        let session_id = self.study_session.fetch_add(1, Ordering::SeqCst) + 1;
+
+        {
+            let mut s = state.write().await;
+            if audio_type == "whitenoise" {
+                s.study_whitenoise_active = true;
+                s.study_lofi_active = false;
+            } else {
+                s.study_lofi_active = true;
+                s.study_whitenoise_active = false;
+            }
+        }
 
         let yt_url = if audio_type == "whitenoise" {
             WHITENOISE_YOUTUBE_URL
@@ -295,18 +336,23 @@ impl ModuleManager {
             LOFI_YOUTUBE_URL
         };
 
-        let tag = if audio_type == "whitenoise" {
-            "[RUIDO-BLANCO]"
+        let tag: &'static str = if audio_type == "whitenoise" {
+            "ffmpeg-whitenoise"
         } else {
-            "[LOFI]"
+            "ffmpeg-lofi"
         };
 
-        let yt_cmd = Command::new("/usr/local/bin/yt-dlp")
+        let mut yt_cmd = tokio::process::Command::new("/usr/local/bin/yt-dlp");
+        yt_cmd
             .args(["-g", "-f", "bestaudio", yt_url])
-            .output();
+            .kill_on_drop(true);
 
-        let stream_url = match yt_cmd {
-            Ok(out) => {
+        let stream_url = match tokio::time::timeout(Duration::from_secs(20), yt_cmd.output()).await {
+            Ok(Ok(out)) => {
+                if !out.status.success() {
+                    let err_txt = String::from_utf8_lossy(&out.stderr);
+                    tracing::error!("[{}] yt-dlp exited ({}): {}", tag, out.status, err_txt.trim());
+                }
                 let stdout = String::from_utf8_lossy(&out.stdout);
                 stdout
                     .lines()
@@ -315,11 +361,19 @@ impl ModuleManager {
                     .unwrap_or_default()
                     .to_string()
             }
-            Err(e) => {
-                tracing::error!("{} yt-dlp error: {}", tag, e);
+            Ok(Err(e)) => {
+                tracing::error!("[{}] yt-dlp error: {}", tag, e);
+                String::new()
+            }
+            Err(_) => {
+                tracing::error!("[{}] yt-dlp timeout (20s)", tag);
                 String::new()
             }
         };
+
+        if self.study_session.load(Ordering::SeqCst) != session_id {
+            return false;
+        }
 
         if stream_url.is_empty() {
             let mut s = state.write().await;
@@ -362,27 +416,68 @@ impl ModuleManager {
         match Command::new("ffmpeg")
             .args(&ff_args)
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
         {
-            Ok(child) => {
+            Ok(mut child) => {
+                let last_err = spawn_stderr_logger(tag, child.stderr.take());
+
+                if self.study_session.load(Ordering::SeqCst) != session_id {
+                    kill_children_blocking(vec![child]).await;
+                    return false;
+                }
+
                 {
                     let mut lock = self.study_stream_child.lock().unwrap();
                     *lock = Some(child);
                 }
 
-                let mut s = state.write().await;
-                if audio_type == "whitenoise" {
-                    s.study_whitenoise_active = true;
-                    s.study_lofi_active = false;
-                } else {
-                    s.study_lofi_active = true;
-                    s.study_whitenoise_active = false;
-                }
+                // Monitor ffmpeg exit cleanly without holding locks across awaits
+                let child_arc = self.study_stream_child.clone();
+                let sess_arc = self.study_session.clone();
+                let state_clone = state.clone();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        if sess_arc.load(Ordering::SeqCst) != session_id {
+                            break;
+                        }
+                        let exited = {
+                            let mut lock = child_arc.lock().unwrap();
+                            if let Some(ref mut proc) = *lock {
+                                match proc.try_wait() {
+                                    Ok(Some(st)) => {
+                                        *lock = None;
+                                        Some(st)
+                                    }
+                                    Ok(None) => None,
+                                    Err(_) => {
+                                        *lock = None;
+                                        break;
+                                    }
+                                }
+                            } else {
+                                break;
+                            }
+                        };
+
+                        if let Some(st) = exited {
+                            if sess_arc.load(Ordering::SeqCst) == session_id {
+                                let msg = last_err.lock().map(|g| g.clone()).unwrap_or_default();
+                                tracing::error!("[{}] ffmpeg terminó inesperadamente ({}): {}", tag, st, msg);
+                                let mut s = state_clone.write().await;
+                                s.study_lofi_active = false;
+                                s.study_whitenoise_active = false;
+                            }
+                            break;
+                        }
+                    }
+                });
+
                 true
             }
             Err(e) => {
-                tracing::error!("{} Failed to start ffmpeg: {}", tag, e);
+                tracing::error!("[{}] Failed to start ffmpeg: {}", tag, e);
                 let mut s = state.write().await;
                 s.study_lofi_active = false;
                 s.study_whitenoise_active = false;

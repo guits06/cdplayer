@@ -8,7 +8,7 @@ extern "C" {
 #define MAX_TRACKS 99
 #define CD_FRAME_SIZE 2352     // 1 audio sector = 2352 bytes = 588 stereo 16-bit samples
 #define CD_FRAMES_PER_SEC 75   // 75 sectors/sec = 176400 bytes/sec
-#define RING_BUFFER_SECTORS 3500 // ~8.2 MB RAM buffer (~46.6 seconds of audio)
+#define RING_BUFFER_SECTORS 7500 // ~17.6 MB RAM buffer (~100 seconds of audio)
 
 typedef struct {
     int track_num;

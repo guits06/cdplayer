@@ -1,6 +1,6 @@
 use crate::bluetooth::BluetoothController;
 use crate::cd_monitor::get_track_list;
-use crate::hardware::{detect_usb_dac, get_audio_interfaces, get_cd_device, sync_external_volume};
+use crate::hardware::{get_audio_interfaces, get_cd_device, refresh_usb_dac, sync_external_volume};
 use crate::modules::ModuleManager;
 use crate::musicbrainz::query_musicbrainz;
 use crate::playback::{pause_playback, resume_playback, start_playback_unsafe, stop_playback_unsafe};
@@ -118,9 +118,8 @@ async fn get_snapshot(ctx: &AppContext) -> Response {
 
     let snap = {
         let mut s = ctx.state.write().await;
-        if s.state == "idle" {
-            let d = detect_usb_dac(s.manual_dac, &s.dac_name);
-            s.dac_name = d;
+        if s.state == "idle" || s.state == "no_disc" || s.state == "error" {
+            let _ = refresh_usb_dac(&mut s);
         }
         s.snapshot(mods, caps, has_voip, has_study)
     };
@@ -263,7 +262,14 @@ async fn handle_get_play(State(ctx): State<AppContext>, req: Request) -> Respons
         }
     };
 
-    start_playback_unsafe(ctx.state.clone(), tr, seek_time).await;
+    start_playback_unsafe(
+        ctx.state.clone(),
+        Some(ctx.bluetooth.clone()),
+        Some(ctx.modules.clone()),
+        tr,
+        seek_time,
+    )
+    .await;
     get_snapshot(&ctx).await
 }
 
@@ -273,7 +279,12 @@ async fn handle_get_pause(State(ctx): State<AppContext>) -> Response {
 }
 
 async fn handle_get_resume(State(ctx): State<AppContext>) -> Response {
-    resume_playback(ctx.state.clone()).await;
+    resume_playback(
+        ctx.state.clone(),
+        Some(ctx.bluetooth.clone()),
+        Some(ctx.modules.clone()),
+    )
+    .await;
     get_snapshot(&ctx).await
 }
 
@@ -449,15 +460,20 @@ async fn handle_post_play(State(ctx): State<AppContext>, req: Request) -> Respon
     {
         let mut s = ctx.state.write().await;
         if s.state == "paused" && target_track.is_none() && seek_time == 0.0 {
+            let mut st = crate::cdda_ffi::CDStatusC::default();
             unsafe {
-                let r = crate::cdda_ffi::cdda_resume();
-                if r == 0 {
-                    s.state = "playing".to_string();
-                } else {
-                    should_start = true;
-                    track_to_play = s.current_track;
-                    actual_seek = s.pause_position;
+                crate::cdda_ffi::cdda_get_status(&mut st);
+            }
+            if st.state == 2 {
+                unsafe {
+                    crate::cdda_ffi::cdda_resume();
                 }
+                s.state = "playing".to_string();
+                s.play_start_time = Some(std::time::Instant::now());
+            } else {
+                should_start = true;
+                track_to_play = s.current_track;
+                actual_seek = s.pause_position;
             }
         } else if s.state == "playing" && target_track.is_none() && seek_time == 0.0 {
             // Already playing
@@ -468,7 +484,14 @@ async fn handle_post_play(State(ctx): State<AppContext>, req: Request) -> Respon
     }
 
     if should_start {
-        start_playback_unsafe(ctx.state.clone(), track_to_play, actual_seek).await;
+        start_playback_unsafe(
+            ctx.state.clone(),
+            Some(ctx.bluetooth.clone()),
+            Some(ctx.modules.clone()),
+            track_to_play,
+            actual_seek,
+        )
+        .await;
     }
 
     get_snapshot(&ctx).await
@@ -489,7 +512,12 @@ async fn handle_post_resume(State(ctx): State<AppContext>) -> Response {
     if is_bt {
         ctx.bluetooth.play().await;
     } else {
-        resume_playback(ctx.state.clone()).await;
+        resume_playback(
+            ctx.state.clone(),
+            Some(ctx.bluetooth.clone()),
+            Some(ctx.modules.clone()),
+        )
+        .await;
     }
     get_snapshot(&ctx).await
 }
@@ -511,8 +539,12 @@ async fn handle_post_prev(State(ctx): State<AppContext>) -> Response {
     } else {
         let (target, _elapsed) = {
             let s = ctx.state.read().await;
-            let elapsed = if let Some(start) = s.play_start_time {
-                start.elapsed().as_secs_f64() + s.seek_offset_time
+            let elapsed = if s.fallback_p_play.is_some() {
+                if let Some(start) = s.play_start_time {
+                    start.elapsed().as_secs_f64() + s.seek_offset_time
+                } else {
+                    (s.bytes_played as f64) / 176400.0
+                }
             } else {
                 (s.bytes_played as f64) / 176400.0
             };
@@ -529,7 +561,14 @@ async fn handle_post_prev(State(ctx): State<AppContext>) -> Response {
             };
             (target, elapsed)
         };
-        start_playback_unsafe(ctx.state.clone(), target, 0.0).await;
+        start_playback_unsafe(
+            ctx.state.clone(),
+            Some(ctx.bluetooth.clone()),
+            Some(ctx.modules.clone()),
+            target,
+            0.0,
+        )
+        .await;
     }
     get_snapshot(&ctx).await
 }
@@ -549,7 +588,14 @@ async fn handle_post_next(State(ctx): State<AppContext>) -> Response {
             }
         };
         if let Some(nt) = target {
-            start_playback_unsafe(ctx.state.clone(), nt, 0.0).await;
+            start_playback_unsafe(
+                ctx.state.clone(),
+                Some(ctx.bluetooth.clone()),
+                Some(ctx.modules.clone()),
+                nt,
+                0.0,
+            )
+            .await;
         }
     }
     get_snapshot(&ctx).await
@@ -564,7 +610,14 @@ async fn handle_post_seek(State(ctx): State<AppContext>, req: Request) -> Respon
         .unwrap_or(0.0);
 
     let cur_track = { ctx.state.read().await.current_track };
-    start_playback_unsafe(ctx.state.clone(), cur_track, pos).await;
+    start_playback_unsafe(
+        ctx.state.clone(),
+        Some(ctx.bluetooth.clone()),
+        Some(ctx.modules.clone()),
+        cur_track,
+        pos,
+    )
+    .await;
     get_snapshot(&ctx).await
 }
 
@@ -586,9 +639,16 @@ async fn handle_post_select_interface(State(ctx): State<AppContext>, req: Reques
     };
 
     if was_playing {
-        start_playback_unsafe(ctx.state.clone(), cur_track, curr_pos).await;
+        start_playback_unsafe(
+            ctx.state.clone(),
+            Some(ctx.bluetooth.clone()),
+            Some(ctx.modules.clone()),
+            cur_track,
+            curr_pos,
+        )
+        .await;
     } else if is_pc {
-        start_pc_audio_receiver("low".to_string(), ctx.state.clone()).await;
+        start_pc_audio_receiver("low".to_string(), ctx.state.clone(), ctx.modules.clone()).await;
     }
 
     get_snapshot(&ctx).await
@@ -603,12 +663,12 @@ async fn handle_post_pc_audio_enable(State(ctx): State<AppContext>, req: Request
         .to_string();
 
     ctx.bluetooth.disable().await;
-    start_pc_audio_receiver(mode, ctx.state.clone()).await;
+    start_pc_audio_receiver(mode, ctx.state.clone(), ctx.modules.clone()).await;
     get_snapshot(&ctx).await
 }
 
 async fn handle_post_pc_audio_disable(State(ctx): State<AppContext>) -> Response {
-    stop_pc_audio_receiver(ctx.state.clone()).await;
+    stop_pc_audio_receiver(ctx.state.clone(), true).await;
     get_snapshot(&ctx).await
 }
 
@@ -660,15 +720,22 @@ async fn handle_post_modules_voip(State(ctx): State<AppContext>, req: Request) -
 
 async fn handle_post_bluetooth_mode(State(ctx): State<AppContext>, req: Request) -> Response {
     let params = parse_params(req).await;
-    let mode = params
+    let mut mode = params
         .get("mode")
         .and_then(|v| v.as_str())
         .unwrap_or("both");
+    if !ctx.modules.has_capability("telephony").await && (mode == "voip" || mode == "both") {
+        mode = "music";
+    }
+    if mode == "music" || mode == "both" {
+        ctx.modules.stop_study_stream(ctx.state.clone()).await;
+    }
     ctx.bluetooth.set_mode(mode).await;
     get_snapshot(&ctx).await
 }
 
 async fn handle_post_bluetooth_enable(State(ctx): State<AppContext>) -> Response {
+    ctx.modules.stop_study_stream(ctx.state.clone()).await;
     let has_voip = ctx.modules.has_capability("telephony").await;
     ctx.bluetooth.enable(has_voip).await;
     get_snapshot(&ctx).await
@@ -680,6 +747,13 @@ async fn handle_post_bluetooth_disable(State(ctx): State<AppContext>) -> Respons
 }
 
 async fn handle_post_bluetooth_toggle(State(ctx): State<AppContext>) -> Response {
+    let is_currently_off = {
+        let s = ctx.state.read().await;
+        s.bt_mode == "off" && !s.bluetooth_active
+    };
+    if is_currently_off {
+        ctx.modules.stop_study_stream(ctx.state.clone()).await;
+    }
     let has_voip = ctx.modules.has_capability("telephony").await;
     ctx.bluetooth.toggle(has_voip).await;
     get_snapshot(&ctx).await
@@ -788,7 +862,14 @@ async fn handle_post_set_buffer(State(ctx): State<AppContext>, req: Request) -> 
     };
 
     if should_restart {
-        start_playback_unsafe(ctx.state.clone(), cur_track, curr_pos).await;
+        start_playback_unsafe(
+            ctx.state.clone(),
+            Some(ctx.bluetooth.clone()),
+            Some(ctx.modules.clone()),
+            cur_track,
+            curr_pos,
+        )
+        .await;
     }
 
     get_snapshot(&ctx).await
@@ -877,35 +958,37 @@ async fn handle_study_disable(State(ctx): State<AppContext>) -> Response {
         let mut s = ctx.state.write().await;
         s.study_mode_active = false;
     }
-    ctx.modules.stop_study_stream(ctx.state.clone());
+    ctx.modules.stop_study_stream(ctx.state.clone()).await;
     get_snapshot(&ctx).await
 }
 
 async fn handle_study_lofi_start(State(ctx): State<AppContext>) -> Response {
     let m = ctx.modules.clone();
     let s = ctx.state.clone();
+    let bt = ctx.bluetooth.clone();
     tokio::spawn(async move {
-        m.start_study_stream("lofi", s).await;
+        m.start_study_stream("lofi", s, bt).await;
     });
     get_snapshot(&ctx).await
 }
 
 async fn handle_study_lofi_stop(State(ctx): State<AppContext>) -> Response {
-    ctx.modules.stop_study_stream(ctx.state.clone());
+    ctx.modules.stop_study_stream(ctx.state.clone()).await;
     get_snapshot(&ctx).await
 }
 
 async fn handle_study_whitenoise_start(State(ctx): State<AppContext>) -> Response {
     let m = ctx.modules.clone();
     let s = ctx.state.clone();
+    let bt = ctx.bluetooth.clone();
     tokio::spawn(async move {
-        m.start_study_stream("whitenoise", s).await;
+        m.start_study_stream("whitenoise", s, bt).await;
     });
     get_snapshot(&ctx).await
 }
 
 async fn handle_study_whitenoise_stop(State(ctx): State<AppContext>) -> Response {
-    ctx.modules.stop_study_stream(ctx.state.clone());
+    ctx.modules.stop_study_stream(ctx.state.clone()).await;
     get_snapshot(&ctx).await
 }
 

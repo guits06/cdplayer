@@ -5,13 +5,14 @@ mod hardware;
 mod modules;
 mod musicbrainz;
 mod pc_audio;
+mod pc_audio_ffi;
 mod playback;
 mod server;
 mod state;
 
 use bluetooth::BluetoothController;
 use cd_monitor::spawn_cd_insertion_monitor;
-use hardware::{detect_usb_dac, get_cd_device, sync_external_volume};
+use hardware::{get_cd_device, refresh_usb_dac, sync_external_volume};
 use modules::ModuleManager;
 use playback::stop_playback_unsafe;
 use server::{create_router, AppContext};
@@ -59,16 +60,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     tracing::info!("Iniciando backend nativo en Rust para RPi CD Player...");
 
-    // 4. Initialize native C engine
+    // 4. Initialize native C engines (CDDA + PC Audio)
     let dev = get_cd_device();
     if let Ok(c_dev) = CString::new(dev.clone()) {
         unsafe {
             let res = cdda_ffi::cdda_init(c_dev.as_ptr(), 2);
             if res == 0 {
-                tracing::info!("Motor nativo C CDDA cargado con éxito (Bit-Perfect ALSA, buffer 8MB, velocidad 2x fija).");
+                tracing::info!("Motor nativo C CDDA cargado con éxito (Bit-Perfect ALSA, buffer ~100s).");
             } else {
                 tracing::warn!("cdda_init retornó {}", res);
             }
+        }
+    }
+    unsafe {
+        if pc_audio_ffi::pc_audio_init() == 0 {
+            tracing::info!("Motor nativo C PC Audio cargado con éxito (Bit-Perfect hw:AUDIO S32_LE).");
         }
     }
 
@@ -81,14 +87,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Initial DAC and ALSA volume sync
     let dac_name = {
         let mut s = state.write().await;
-        let d = detect_usb_dac(s.manual_dac, &s.dac_name);
-        s.dac_name = d.clone();
-        d
+        refresh_usb_dac(&mut s)
     };
     sync_external_volume(100, 100, false, false, &dac_name);
 
-    // 6. Spawn CD insertion monitoring task
-    spawn_cd_insertion_monitor(state.clone());
+    // 6. Spawn CD insertion monitor & PC Audio TCP/UDP auto-connect control server
+    spawn_cd_insertion_monitor(state.clone(), bluetooth.clone(), modules.clone());
+    pc_audio::spawn_pc_control_server(state.clone(), modules.clone(), bluetooth.clone());
 
     // 7. Setup Web Servers
     let ctx_8000 = AppContext {
@@ -157,6 +162,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Cleanup on exit
     stop_playback_unsafe(state.clone()).await;
     unsafe {
+        pc_audio_ffi::pc_audio_close();
         cdda_ffi::cdda_close();
     }
     tracing::info!("Servidores detenidos correctamente.");

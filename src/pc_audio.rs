@@ -1,143 +1,429 @@
-use crate::hardware::{detect_usb_dac, sync_external_volume};
+use crate::bluetooth::BluetoothController;
+use crate::cdda_ffi;
+use crate::hardware::{refresh_usb_dac, sync_external_volume};
+use crate::modules::ModuleManager;
+use crate::pc_audio_ffi;
 use crate::playback::stop_playback_unsafe;
 use crate::state::PlayerState;
-use std::net::UdpSocket;
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::ffi::CString;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::RwLock;
 
-pub async fn start_pc_audio_receiver(mode: String, state_ref: Arc<RwLock<PlayerState>>) {
+pub const PC_CTRL_PORT: u16 = 4010;
+pub const PC_LEGACY_RTP_PORT: u16 = 3000;
+const PC_DISCOVER_REQ: &[u8] = b"PC_AUDIO_DISCOVER_V1";
+const PC_DISCOVER_REPLY: &[u8] = b"PC_AUDIO_HERE_V1 4010";
+const MANUAL_BLOCK_COOLDOWN: Duration = Duration::from_secs(30);
+
+fn is_busy_locked(s: &PlayerState) -> bool {
+    if s.pc_session_connected {
+        return true;
+    }
+    if let Some(until) = s.pc_manual_block_until {
+        if Instant::now() < until {
+            return true;
+        }
+    }
+    if s.state == "playing" || s.state == "starting" {
+        return true;
+    }
+    if s.bluetooth_active && s.bt_connected {
+        return true;
+    }
+    if s.study_lofi_active || s.study_whitenoise_active {
+        return true;
+    }
+    false
+}
+
+fn restore_after_pc_locked(s: &mut PlayerState) {
+    s.pc_audio_active = false;
+    s.pc_session_connected = false;
+    s.pc_client_label.clear();
+    if let Some(saved) = s.saved_cd_artist.take() {
+        s.album_artist = saved;
+    }
+    if s.state == "pc_audio" {
+        s.state = if s.tracks.is_empty() {
+            "no_disc".to_string()
+        } else {
+            "idle".to_string()
+        };
+    }
+}
+
+pub async fn start_pc_audio_receiver(
+    mode: String,
+    state_ref: Arc<RwLock<PlayerState>>,
+    modules: Arc<ModuleManager>,
+) {
+    modules.stop_study_stream(state_ref.clone()).await;
     stop_playback_unsafe(state_ref.clone()).await;
 
-    let (dac_id, vol_l, vol_r, mute_l, mute_r) = {
+    let (session_id, dac_id, vol_l, vol_r, mute_l, mute_r) = {
         let mut s = state_ref.write().await;
+        s.session_id += 1;
+        let sid = s.session_id;
+        s.pc_manual_block_until = None;
         s.pc_audio_active = true;
+        s.pc_session_connected = false;
+        s.pc_client_label.clear();
         s.state = "pc_audio".to_string();
         s.error_message.clear();
-        let detected = detect_usb_dac(s.manual_dac, &s.dac_name);
-        s.dac_name = detected.clone();
-        (detected, s.vol_l, s.vol_r, s.mute_l, s.mute_r)
-    };
-
-    let alsa_dev = if dac_id == "AUDIO" && Path::new("/etc/asound.conf").exists() {
-        "stream_vol".to_string()
-    } else if dac_id != "default" && dac_id != "disconnected" {
-        format!("plughw:{}", dac_id)
-    } else {
-        "default".to_string()
+        if s.saved_cd_artist.is_none() {
+            s.saved_cd_artist = Some(s.album_artist.clone());
+        }
+        s.album_artist = "Receptor de audio nativo (puerto 3000)".to_string();
+        let detected = refresh_usb_dac(&mut s);
+        (sid, detected, s.vol_l, s.vol_r, s.mute_l, s.mute_r)
     };
 
     sync_external_volume(vol_l, vol_r, mute_l, mute_r, &dac_id);
 
-    tracing::info!(
-        "Audio Receiver (GStreamer RTP) [Modo: {}]: Port 3000, DAC: {}",
-        mode,
-        alsa_dev
-    );
+    let dac_clone = dac_id.clone();
+    let bind_res = tokio::task::spawn_blocking(move || {
+        let c_dac = CString::new(dac_clone).unwrap_or_else(|_| CString::new("AUDIO").unwrap());
+        unsafe { pc_audio_ffi::pc_audio_start_session(c_dac.as_ptr(), PC_LEGACY_RTP_PORT) }
+    })
+    .await
+    .unwrap_or(-1);
 
-    let (queue_params, alsa_params): (Vec<&str>, Vec<&str>) = match mode.as_str() {
-        "ultra_low" => (
-            vec![
-                "queue",
-                "max-size-buffers=3",
-                "max-size-bytes=0",
-                "max-size-time=15000000",
-                "leaky=downstream",
-            ],
-            vec![
-                "alsasink",
-                "sync=false",
-                "buffer-time=20000",
-                "latency-time=5000",
-            ],
-        ),
-        "lossless" => (
-            vec![
-                "queue",
-                "max-size-buffers=0",
-                "max-size-bytes=0",
-                "max-size-time=120000000",
-                "leaky=no",
-            ],
-            vec![
-                "alsasink",
-                "sync=false",
-                "buffer-time=120000",
-                "latency-time=20000",
-            ],
-        ),
-        _ => (
-            vec![
-                "queue",
-                "max-size-buffers=0",
-                "max-size-bytes=0",
-                "max-size-time=100000000",
-                "leaky=no",
-            ],
-            vec![
-                "alsasink",
-                "sync=false",
-                "buffer-time=100000",
-                "latency-time=20000",
-            ],
-        ),
-    };
-
-    let mut args = vec![
-        "-q",
-        "udpsrc",
-        "port=3000",
-        "buffer-size=4194304",
-        "caps=application/x-rtp,media=audio,clock-rate=48000,encoding-name=L24,channels=2",
-        "!",
-        "rtpL24depay",
-        "!",
-    ];
-    args.extend(queue_params);
-    args.extend(["!", "audioconvert", "!", "audioresample", "!"]);
-    args.extend(alsa_params);
-    let dev_arg = format!("device={}", alsa_dev);
-    args.push(&dev_arg);
-
-    match Command::new("gst-launch-1.0")
-        .args(&args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(child) => {
-            let mut s = state_ref.write().await;
-            s.pc_audio_proc = Some(child);
-        }
-        Err(e) => {
-            tracing::error!("Error ejecutando gst-launch-1.0: {}", e);
-            let mut s = state_ref.write().await;
+    if bind_res <= 0 {
+        let err = pc_audio_ffi::get_error_string();
+        tracing::error!("Error iniciando motor nativo PC Audio (modo {}): {}", mode, err);
+        let mut s = state_ref.write().await;
+        if s.session_id == session_id {
+            restore_after_pc_locked(&mut s);
             s.state = "error".to_string();
-            s.error_message = format!("Error GStreamer: {}", e);
+            s.error_message = if err.is_empty() {
+                "Error iniciando receptor nativo de audio".to_string()
+            } else {
+                err
+            };
         }
+        return;
     }
 
-    // Spawn UDP ping responder
+    tracing::info!(
+        "PC Audio nativo iniciado en puerto UDP {} (DAC: {}, modo solicitado: {})",
+        bind_res,
+        dac_id,
+        mode
+    );
+
+    // Keep legacy UDP 3001 PING/PONG responder alive for older Android client compatibility
+    let sr_udp = state_ref.clone();
     tokio::spawn(async move {
-        if let Ok(socket) = UdpSocket::bind("0.0.0.0:3001") {
-            let _ = socket.set_read_timeout(Some(Duration::from_millis(500)));
-            let mut buf = [0u8; 1024];
-            while let Ok((amt, src)) = socket.recv_from(&mut buf) {
-                let _ = socket.send_to(&buf[..amt], src);
+        let Ok(socket) = UdpSocket::bind("0.0.0.0:3001").await else {
+            return;
+        };
+        let mut buf = [0u8; 1024];
+        loop {
+            match tokio::time::timeout(Duration::from_millis(250), socket.recv_from(&mut buf)).await {
+                Ok(Ok((amt, src))) => {
+                    if amt >= 4 && &buf[..4] == b"PING" {
+                        let mut reply = Vec::with_capacity(amt);
+                        reply.extend_from_slice(b"PONG");
+                        reply.extend_from_slice(&buf[4..amt]);
+                        let _ = socket.send_to(&reply, src).await;
+                    }
+                }
+                Ok(Err(_)) => break,
+                Err(_) => {
+                    let s = sr_udp.read().await;
+                    if !s.pc_audio_active || s.session_id != session_id {
+                        break;
+                    }
+                }
             }
         }
     });
 }
 
-pub async fn stop_pc_audio_receiver(state_ref: Arc<RwLock<PlayerState>>) {
-    let mut s = state_ref.write().await;
-    s.pc_audio_active = false;
-    if let Some(mut child) = s.pc_audio_proc.take() {
-        let _ = child.kill();
+pub async fn stop_pc_audio_receiver(
+    state_ref: Arc<RwLock<PlayerState>>,
+    set_manual_cooldown: bool,
+) {
+    {
+        let mut s = state_ref.write().await;
+        s.session_id += 1;
+        if set_manual_cooldown {
+            s.pc_manual_block_until = Some(Instant::now() + MANUAL_BLOCK_COOLDOWN);
+        }
+        restore_after_pc_locked(&mut s);
     }
-    if s.state == "pc_audio" {
-        s.state = "idle".to_string();
+
+    let _ = tokio::task::spawn_blocking(|| unsafe {
+        pc_audio_ffi::pc_audio_stop_session();
+    })
+    .await;
+}
+
+pub fn spawn_pc_control_server(
+    state_ref: Arc<RwLock<PlayerState>>,
+    modules: Arc<ModuleManager>,
+    bluetooth: Arc<BluetoothController>,
+) {
+    // 1. UDP Discovery Responder on port 4010
+    tokio::spawn(async move {
+        let socket = match UdpSocket::bind(("0.0.0.0", PC_CTRL_PORT)).await {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::error!("No se pudo enlazar UDP discovery en puerto {}: {}", PC_CTRL_PORT, e);
+                return;
+            }
+        };
+        tracing::info!("PC Audio discovery UDP activo en puerto {}", PC_CTRL_PORT);
+        let mut buf = [0u8; 256];
+        loop {
+            match socket.recv_from(&mut buf).await {
+                Ok((amt, src)) => {
+                    let msg = buf[..amt].trim_ascii();
+                    if msg == PC_DISCOVER_REQ {
+                        let _ = socket.send_to(PC_DISCOVER_REPLY, src).await;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("PC Audio discovery UDP error: {}", e);
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }
+        }
+    });
+
+    // 2. TCP Control Handshake Server on port 4010 (Steps 3.1 - 3.5)
+    tokio::spawn(async move {
+        let listener = match TcpListener::bind(("0.0.0.0", PC_CTRL_PORT)).await {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::error!("No se pudo enlazar TCP control en puerto {}: {}", PC_CTRL_PORT, e);
+                return;
+            }
+        };
+        tracing::info!("PC Audio control TCP activo en puerto {}", PC_CTRL_PORT);
+
+        loop {
+            match listener.accept().await {
+                Ok((stream, addr)) => {
+                    let _ = stream.set_nodelay(true);
+                    let sr = state_ref.clone();
+                    let mods = modules.clone();
+                    let bt = bluetooth.clone();
+                    tokio::spawn(async move {
+                        handle_control_client(stream, addr, sr, mods, bt).await;
+                    });
+                }
+                Err(e) => {
+                    tracing::warn!("PC Audio TCP accept error: {}", e);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+    });
+}
+
+async fn handle_control_client(
+    stream: TcpStream,
+    peer: std::net::SocketAddr,
+    state_ref: Arc<RwLock<PlayerState>>,
+    modules: Arc<ModuleManager>,
+    bluetooth: Arc<BluetoothController>,
+) {
+    let (rd, mut wr) = stream.into_split();
+    let mut reader = BufReader::new(rd);
+    let mut line = String::new();
+    let mut owned_session: Option<u64> = None;
+    let mut client_name = peer.ip().to_string();
+    let mut last_tcp_rx = Instant::now();
+
+    loop {
+        line.clear();
+        let read_fut = tokio::time::timeout(Duration::from_millis(250), reader.read_line(&mut line));
+
+        match read_fut.await {
+            Ok(Ok(0)) => break, // EOF
+            Ok(Ok(_)) => {
+                last_tcp_rx = Instant::now();
+                let cmd = line.trim();
+                if cmd.is_empty() {
+                    continue;
+                }
+
+                if cmd == "CHECK_BUSY" {
+                    let busy = {
+                        let s = state_ref.read().await;
+                        is_busy_locked(&s)
+                    };
+                    let reply = if busy { b"1\n" } else { b"0\n" };
+                    if wr.write_all(reply).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+
+                if let Some(rest) = cmd.strip_prefix("REQ_PORT") {
+                    if owned_session.is_some() {
+                        let _ = wr.write_all(b"BUSY\n").await;
+                        continue;
+                    }
+                    let mut parts = rest.split_whitespace();
+                    if let Some(name) = parts.next() {
+                        client_name = name.chars().take(40).collect();
+                    }
+                    let _capture_rate: u32 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(48000);
+
+                    // Atomically check availability and reserve PC session
+                    let reserved = {
+                        let mut s = state_ref.write().await;
+                        if is_busy_locked(&s) {
+                            None
+                        } else {
+                            let bt_was_active = s.bluetooth_active;
+                            let study_was_active = s.study_lofi_active || s.study_whitenoise_active;
+                            s.session_id += 1;
+                            let sid = s.session_id;
+                            s.pc_session_connected = true;
+                            s.pc_audio_active = true;
+                            s.pc_client_label = client_name.clone();
+                            if s.saved_cd_artist.is_none() {
+                                s.saved_cd_artist = Some(s.album_artist.clone());
+                            }
+                            s.album_artist = format!("{} • midiendo enlace...", client_name);
+                            s.state = "pc_audio".to_string();
+                            s.error_message.clear();
+                            let dac_id = refresh_usb_dac(&mut s);
+                            Some((sid, dac_id, bt_was_active, study_was_active, s.vol_l, s.vol_r, s.mute_l, s.mute_r))
+                        }
+                    };
+
+                    let Some((sid, dac_id, bt_was_active, study_was_active, vl, vr, ml, mr)) = reserved else {
+                        let _ = wr.write_all(b"BUSY\n").await;
+                        continue;
+                    };
+
+                    if bt_was_active {
+                        bluetooth.disable().await;
+                    }
+                    if study_was_active {
+                        modules.stop_study_stream(state_ref.clone()).await;
+                    }
+                    sync_external_volume(vl, vr, ml, mr, &dac_id);
+
+                    let dac_clone = dac_id.clone();
+                    let bound_port = tokio::task::spawn_blocking(move || unsafe {
+                        cdda_ffi::cdda_stop();
+                        let c_dac = CString::new(dac_clone).unwrap_or_else(|_| CString::new("AUDIO").unwrap());
+                        pc_audio_ffi::pc_audio_start_session(c_dac.as_ptr(), 0)
+                    })
+                    .await
+                    .unwrap_or(-1);
+
+                    if bound_port <= 0 {
+                        let err = pc_audio_ffi::get_error_string();
+                        tracing::error!("PC Audio REQ_PORT fallo para {}: {}", client_name, err);
+                        let mut s = state_ref.write().await;
+                        if s.session_id == sid {
+                            restore_after_pc_locked(&mut s);
+                        }
+                        let _ = wr.write_all(b"ERR\n").await;
+                        break;
+                    }
+
+                    owned_session = Some(sid);
+                    let reply = format!("PORT {}\n", bound_port);
+                    if wr.write_all(reply.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    tracing::info!(
+                        "PC Audio sesión concedida a {} ({}) -> UDP {} (DAC: {})",
+                        client_name,
+                        peer,
+                        bound_port,
+                        dac_id
+                    );
+                    continue;
+                }
+
+                if let Some(rest) = cmd.strip_prefix("STREAM") {
+                    if let Some(sid) = owned_session {
+                        let parts: Vec<&str> = rest.split_whitespace().collect();
+                        let codec_label = parts.get(1).copied().unwrap_or("24-bit/48kHz");
+                        let kbps = parts.get(2).copied().unwrap_or("2304");
+                        let rtt = parts.get(3).copied().unwrap_or("0");
+                        let mut s = state_ref.write().await;
+                        if s.session_id == sid && s.pc_session_connected {
+                            s.album_artist = format!("{} • {} • {}ms", client_name, codec_label, rtt);
+                        }
+                        tracing::info!(
+                            "PC Audio stream activo [{}]: {} ({} kbps, RTT {} ms)",
+                            client_name,
+                            codec_label,
+                            kbps,
+                            rtt
+                        );
+                    }
+                    let _ = wr.write_all(b"OK\n").await;
+                    continue;
+                }
+
+                if cmd == "PING" {
+                    if wr.write_all(b"PONG\n").await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+
+                if cmd == "BYE" {
+                    tracing::info!("PC Audio desconexión limpia (BYE) de {}", client_name);
+                    break;
+                }
+            }
+            Ok(Err(_)) => break,
+            Err(_) => {
+                // Periodic check for preemption or UDP BYE when owning an active session
+                if let Some(sid) = owned_session {
+                    let still_ours = {
+                        let s = state_ref.read().await;
+                        s.session_id == sid && s.pc_session_connected && s.pc_audio_active
+                    };
+                    let engine_alive = unsafe { pc_audio_ffi::pc_audio_is_running() != 0 };
+                    if !still_ours || !engine_alive || last_tcp_rx.elapsed() > Duration::from_secs(8) {
+                        tracing::info!(
+                            "PC Audio sesión terminada para {} (ours={}, engine={}, tcp_idle={}s)",
+                            client_name,
+                            still_ours,
+                            engine_alive,
+                            last_tcp_rx.elapsed().as_secs()
+                        );
+                        break;
+                    }
+                } else if last_tcp_rx.elapsed() > Duration::from_secs(10) {
+                    break;
+                }
+                continue;
+            }
+        }
+    }
+
+    if let Some(sid) = owned_session {
+        let should_stop = {
+            let mut s = state_ref.write().await;
+            if s.session_id == sid {
+                restore_after_pc_locked(&mut s);
+                true
+            } else {
+                false
+            }
+        };
+        if should_stop {
+            let _ = tokio::task::spawn_blocking(|| unsafe {
+                pc_audio_ffi::pc_audio_stop_session();
+            })
+            .await;
+            tracing::info!("PC Audio liberado (disponible de nuevo) tras sesión de {}", client_name);
+        }
     }
 }

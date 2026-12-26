@@ -1,5 +1,7 @@
+use crate::bluetooth::BluetoothController;
 use crate::cdda_ffi::{self, c_char_to_string, CDDiscInfoC};
 use crate::hardware::{check_cd_inserted, get_cd_device, set_drive_speed};
+use crate::modules::ModuleManager;
 use crate::musicbrainz::query_musicbrainz;
 use crate::playback::start_playback_unsafe;
 use crate::state::{PlayerState, TrackInfo};
@@ -167,6 +169,7 @@ pub fn get_track_list(
             let text = String::from_utf8_lossy(&out.stdout);
             let mut track_titles: HashMap<i32, String> = HashMap::new();
             let mut track_performers: HashMap<i32, String> = HashMap::new();
+            let mut first_trailing_data_lba: Option<i32> = None;
             let mut in_cdtext = false;
             let mut cur_tr = None;
 
@@ -213,12 +216,25 @@ pub fn get_track_list(
                             let t_type = parts[3];
                             if t_type == "audio" && tn < 100 {
                                 raw_entries.push((tn, lba));
+                            } else if t_type == "data"
+                                && !raw_entries.is_empty()
+                                && first_trailing_data_lba.is_none()
+                            {
+                                first_trailing_data_lba = Some(lba);
                             } else if t_type == "leadout" || tn >= 100 {
                                 leadout_lba = lba;
                             }
                         }
                     }
                 }
+            }
+
+            if let Some(data_lba) = first_trailing_data_lba {
+                leadout_lba = if data_lba > 11400 {
+                    data_lba - 11400
+                } else {
+                    data_lba
+                };
             }
 
             if !raw_entries.is_empty() {
@@ -281,7 +297,11 @@ pub fn get_track_list(
     (tracks, album_title, album_artist, leadout_lba, raw_entries)
 }
 
-pub fn spawn_cd_insertion_monitor(state_ref: Arc<RwLock<PlayerState>>) {
+pub fn spawn_cd_insertion_monitor(
+    state_ref: Arc<RwLock<PlayerState>>,
+    bluetooth: Arc<BluetoothController>,
+    modules: Arc<ModuleManager>,
+) {
     tokio::spawn(async move {
         let mut last_disc_present = false;
         let mut toc_failed_since: Option<Instant> = None;
@@ -308,12 +328,18 @@ pub fn spawn_cd_insertion_monitor(state_ref: Arc<RwLock<PlayerState>>) {
                 continue;
             }
 
-            let disc_present = check_cd_inserted(last_disc_present);
+            let prev_presence = last_disc_present;
+            let disc_present = tokio::task::spawn_blocking(move || check_cd_inserted(prev_presence))
+                .await
+                .unwrap_or(prev_presence);
 
             if !disc_present {
                 toc_failed_since = None;
                 let mut s = state_ref.write().await;
-                if s.state != "pc_audio" && s.state != "bluetooth" && (last_disc_present || s.state != "no_disc") {
+                if s.state != "pc_audio"
+                    && s.state != "bluetooth"
+                    && (last_disc_present || s.state != "no_disc")
+                {
                     s.tracks.clear();
                     s.album_title.clear();
                     s.album_artist.clear();
@@ -321,28 +347,40 @@ pub fn spawn_cd_insertion_monitor(state_ref: Arc<RwLock<PlayerState>>) {
                     s.state = "no_disc".to_string();
                 }
             } else if disc_present && !last_disc_present {
-                set_drive_speed(2);
+                let _ = tokio::task::spawn_blocking(|| set_drive_speed(2)).await;
                 tracing::info!("Disco detectado en el lector. Interrumpiendo otros modos y cargando CD...");
 
-                let mut s = state_ref.write().await;
-                s.pc_audio_active = false;
-                if let Some(mut child) = s.pc_audio_proc.take() {
-                    let _ = child.kill();
+                modules.stop_study_stream(state_ref.clone()).await;
+
+                let bt_active = { state_ref.read().await.bluetooth_active };
+                if bt_active {
+                    bluetooth.disable().await;
                 }
-                s.state = "idle".to_string();
+
+                crate::pc_audio::stop_pc_audio_receiver(state_ref.clone(), false).await;
+                {
+                    let mut s = state_ref.write().await;
+                    s.state = "idle".to_string();
+                }
                 toc_failed_since = Some(Instant::now());
             }
 
             if disc_present && (!last_disc_present || toc_failed_since.is_some()) {
-                let (tracks, title, artist, leadout, raw_offsets) = get_track_list(None);
+                let toc_res = tokio::task::spawn_blocking(|| get_track_list(None)).await;
+                let (tracks, title, artist, leadout, raw_offsets) = match toc_res {
+                    Ok(res) => res,
+                    Err(_) => (Vec::new(), String::new(), String::new(), 0, Vec::new()),
+                };
+
                 if !tracks.is_empty() {
                     let leadout_copy = leadout;
                     let no_title = title.is_empty();
+                    let first_track_num = tracks[0].track;
 
                     {
                         let mut s = state_ref.write().await;
                         s.tracks = tracks;
-                        s.current_track = 1;
+                        s.current_track = first_track_num;
                         s.error_message.clear();
                         s.state = "starting".to_string();
                         s.album_title = title;
@@ -352,10 +390,20 @@ pub fn spawn_cd_insertion_monitor(state_ref: Arc<RwLock<PlayerState>>) {
                         s.toc_leadout = leadout;
                     }
 
-                    tracing::info!("Disco cargado correctamente. Iniciando reproducción automática (Pista 1)...");
+                    tracing::info!(
+                        "Disco cargado correctamente. Iniciando reproducción automática (Pista {})...",
+                        first_track_num
+                    );
                     toc_failed_since = None;
 
-                    start_playback_unsafe(state_ref.clone(), 1, 0.0).await;
+                    start_playback_unsafe(
+                        state_ref.clone(),
+                        Some(bluetooth.clone()),
+                        Some(modules.clone()),
+                        first_track_num,
+                        0.0,
+                    )
+                    .await;
 
                     if no_title && leadout_copy > 0 {
                         let sr = state_ref.clone();

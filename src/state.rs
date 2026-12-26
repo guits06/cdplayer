@@ -109,6 +109,10 @@ pub struct PlayerState {
     pub manual_dac: bool,
     pub error_message: String,
     pub pc_audio_active: bool,
+    pub pc_session_connected: bool,
+    pub pc_client_label: String,
+    pub pc_manual_block_until: Option<Instant>,
+    pub saved_cd_artist: Option<String>,
     pub buffer_ms: i32,
     pub buffer_fill_pct: i32,
     pub pause_position: f64,
@@ -151,7 +155,6 @@ pub struct PlayerState {
     pub mute_r: bool,
 
     // Subprocess handles (if any)
-    pub pc_audio_proc: Option<std::process::Child>,
     pub fallback_p_read: Option<std::process::Child>,
     pub fallback_p_play: Option<std::process::Child>,
     pub study_audio_proc: Option<std::process::Child>,
@@ -167,6 +170,10 @@ impl PlayerState {
             manual_dac: false,
             error_message: String::new(),
             pc_audio_active: false,
+            pc_session_connected: false,
+            pc_client_label: String::new(),
+            pc_manual_block_until: None,
+            saved_cd_artist: None,
             buffer_ms: 2500,
             buffer_fill_pct: 0,
             pause_position: 0.0,
@@ -205,7 +212,6 @@ impl PlayerState {
             mute_l: false,
             mute_r: false,
 
-            pc_audio_proc: None,
             fallback_p_read: None,
             fallback_p_play: None,
             study_audio_proc: None,
@@ -226,7 +232,7 @@ impl PlayerState {
         };
 
         let mut elapsed = (self.bytes_played as f64) / 176400.0;
-        if self.state == "playing" {
+        if self.state == "playing" && self.fallback_p_play.is_some() {
             if let Some(start) = self.play_start_time {
                 elapsed = (start.elapsed().as_secs_f64() + self.seek_offset_time).max(0.0);
             }

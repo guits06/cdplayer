@@ -244,16 +244,19 @@ sudo systemctl status cdpanel
   ```
 
 ### Desktop Audio Streamer (`pc_send/`)
-* Precompiled standalone binaries (`rpi_streamer_windows.exe` and `rpi_streamer_linux`) are published on every push to `main` and downloadable from [GitHub Releases](https://github.com/guits06/cdplayer/releases).
-* Redirects system audio to the Raspberry Pi over the local network:
+* Native C11 daemons (`rpi_streamer_linux` and `rpi_streamer_windows.exe`) are published on every push to `main` and downloadable from [GitHub Releases](https://github.com/guits06/cdplayer/releases).
+* Automatic low-latency protocol (`TCP/UDP 4010` control + discovery, dynamic UDP audio port, bandwidth/RTT probe selecting 24-bit/96kHz, 24-bit/48kHz, 16-bit TPDF, or ADPCM4):
+  * Auto-creates / detects a dedicated virtual output device (`rpi_cdplayer` on PipeWire/PulseAudio, `CABLE Input`/`CABLE Output` via VB-Cable on Windows).
+  * Connects automatically when audio starts playing (no touch-panel button press required), retries every 20 s if the Pi is busy or powered off, and disconnects after 60 s of silence.
+  * Feeds the **SMSL SU-1** directly via native ALSA `hw:AUDIO,0` (`S32_LE`, bit-perfect at 100% unmuted).
+* Install as a background startup service:
   ```bash
-  # Linux
-  ./rpi_streamer_linux raspberrypi.local 3000
+  # Linux (systemd --user)
+  ./pc_send/install_linux.sh install
 
-  # Windows
-  .\rpi_streamer_windows.exe raspberrypi.local 3000
+  # Windows (install VB-Cable first, then run from pc_send/)
+  install_windows.bat
   ```
-* A PyQt6 graphical interface (`pc_send/pc_audio_sender.py`) is also provided.
 
 ---
 

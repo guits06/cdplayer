@@ -20,6 +20,9 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Install System Dependencies
         run: |
           sudo apt-get update
@@ -27,6 +30,7 @@ jobs:
             build-essential \
             gcc \
             g++ \
+            gcc-mingw-w64-x86-64 \
             make \
             libasound2-dev \
             libsdl2-dev \
@@ -39,16 +43,17 @@ jobs:
         run: |
           python -m py_compile \
             main.py \
-            rpi_audio_receiver.py \
             modules/cisco_voip/cisco_sync.py \
             modules/study_mode/study_backend.py \
-            pc_send/pc_audio_sender.py \
             touch-panel/panel_server.py
 
-      - name: Build Bit-Perfect CDDA C Audio Engine
+      - name: Syntax-Check Native C Audio Engines
         run: |
-          make clean
-          make
+          gcc -Wall -Wextra -fsyntax-only cdda_engine.c
+          gcc -Wall -Wextra -std=c11 -Ipc_send -fsyntax-only pc_audio_engine.c
+
+      - name: Check Rust Backend & Native Receiver
+        run: cargo check
 
       - name: Build Cisco VoIP SIP Gateway (C)
         run: |
@@ -60,6 +65,7 @@ jobs:
           make -C touch-panel clean || true
           make -C touch-panel
 
-      - name: Build Linux PC Streamer (C++)
+      - name: Build PC Audio Senders (Linux & Windows, C11)
         run: |
-          g++ -O2 pc_send/rpi_streamer_linux.cpp -lpulse -lpulse-simple -pthread -o pc_send/rpi_streamer_linux
+          make -C pc_send clean
+          make -C pc_send all windows

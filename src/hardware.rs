@@ -1,4 +1,5 @@
 use crate::cdda_ffi;
+use crate::pc_audio_ffi;
 use crate::state::AudioInterface;
 use glob::glob;
 use std::fs;
@@ -157,12 +158,39 @@ pub fn get_audio_interfaces() -> Vec<AudioInterface> {
     interfaces
 }
 
-pub fn detect_usb_dac(manual_dac: bool, manual_dac_name: &str) -> String {
-    if manual_dac {
+pub fn resolve_alsa_device(dac_id: &str, softvol_alias: Option<&str>) -> String {
+    if dac_id == "AUDIO" {
+        if let Some(alias) = softvol_alias {
+            if Path::new("/etc/asound.conf").exists() {
+                return alias.to_string();
+            }
+        }
+        return "plughw:AUDIO".to_string();
+    }
+    if dac_id != "default" && dac_id != "disconnected" && !dac_id.is_empty() {
+        return format!("plughw:{}", dac_id);
+    }
+    // Avoid broken root PipeWire ALSA 'default' by falling back to hardware Headphones if present
+    if Path::new("/proc/asound/Headphones").exists() {
+        return "plughw:Headphones".to_string();
+    }
+    "default".to_string()
+}
+
+pub fn refresh_usb_dac(s: &mut crate::state::PlayerState) -> String {
+    let prev_name = s.dac_name.clone();
+    let detected = detect_usb_dac(&mut s.manual_dac, &prev_name);
+    s.dac_name = detected.clone();
+    detected
+}
+
+pub fn detect_usb_dac(manual_dac: &mut bool, manual_dac_name: &str) -> String {
+    if *manual_dac {
         let interfaces = get_audio_interfaces();
         if interfaces.iter().any(|i| i.id == manual_dac_name) {
             return manual_dac_name.to_string();
         }
+        *manual_dac = false;
     }
 
     if let Ok(content) = fs::read_to_string("/proc/asound/cards") {
@@ -185,18 +213,28 @@ pub fn sync_external_volume(vol_l: i32, vol_r: i32, mute_l: bool, mute_r: bool, 
     let eff_l = if mute_l { 0 } else { vol_l };
     let eff_r = if mute_r { 0 } else { vol_r };
 
-    // 1. Sync to native C engine if playing CD
+    // 1. Sync to native C engines (CDDA and PC Audio)
     unsafe {
-        cdda_ffi::cdda_set_channel_volume(eff_l, eff_r);
+        cdda_ffi::cdda_set_channel_volume(vol_l, vol_r);
         cdda_ffi::cdda_set_channel_mute(if mute_l { 1 } else { 0 }, if mute_r { 1 } else { 0 });
+        pc_audio_ffi::pc_audio_set_volume(
+            vol_l,
+            vol_r,
+            if mute_l { 1 } else { 0 },
+            if mute_r { 1 } else { 0 },
+        );
     }
 
-    // 2. Sync to ALSA softvol controls (Stream and Bluetooth)
-    let card = if dac_name != "default" && dac_name != "disconnected" {
+    // 2. Sync to ALSA softvol controls (Stream and Bluetooth) if the ALSA card exists
+    let card = if dac_name != "default" && dac_id_is_valid(dac_name) {
         dac_name
     } else {
         "AUDIO"
     };
+
+    if !Path::new(&format!("/proc/asound/{}", card)).exists() {
+        return;
+    }
 
     let stream_val = format!("{}%,{}%", eff_l, eff_r);
 
@@ -216,4 +254,49 @@ pub fn sync_external_volume(vol_l: i32, vol_r: i32, mute_l: bool, mute_r: bool, 
     let _ = Command::new("amixer")
         .args(["-c", card, "set", "Bluetooth", &stream_val])
         .output();
+}
+
+fn dac_id_is_valid(dac_name: &str) -> bool {
+    dac_name != "disconnected" && !dac_name.is_empty()
+}
+
+/// Spawns a background thread reading child stderr, logging each non-empty line and
+/// recording the most recent line for error reporting.
+pub fn spawn_stderr_logger(
+    tag: &'static str,
+    stderr: Option<std::process::ChildStderr>,
+) -> std::sync::Arc<std::sync::Mutex<String>> {
+    let last_line = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    if let Some(err_stream) = stderr {
+        let last_clone = last_line.clone();
+        thread::spawn(move || {
+            use std::io::{BufRead, BufReader};
+            let reader = BufReader::new(err_stream);
+            for line in reader.lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    tracing::warn!("[{}] {}", tag, trimmed);
+                    if let Ok(mut guard) = last_clone.lock() {
+                        *guard = trimmed.to_string();
+                    }
+                }
+            }
+        });
+    }
+    last_line
+}
+
+/// Kills and synchronously reaps child processes off the Tokio runtime so file descriptors
+/// (including ALSA PCM handles) are guaranteed closed before returning.
+pub async fn kill_children_blocking(mut children: Vec<std::process::Child>) {
+    if children.is_empty() {
+        return;
+    }
+    let _ = tokio::task::spawn_blocking(move || {
+        for child in &mut children {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    })
+    .await;
 }
