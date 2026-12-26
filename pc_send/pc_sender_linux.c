@@ -26,6 +26,8 @@
 
 #define CAP_RING_FRAMES 32768U
 #define CAP_RING_MASK   (CAP_RING_FRAMES - 1U)
+#define CAP_MAX_BACKLOG_MS 16U
+#define CAP_PRE_ROLL_MS 12U
 
 typedef enum {
     ST_IDLE = 0,
@@ -214,6 +216,15 @@ static size_t cap_read(float* dst, size_t max_frames) {
     }
     atomic_store_explicit(&g_cap_r, r + max_frames, memory_order_release);
     return max_frames;
+}
+
+static size_t cap_skip_oldest(size_t frames) {
+    size_t w = atomic_load_explicit(&g_cap_w, memory_order_acquire);
+    size_t r = atomic_load_explicit(&g_cap_r, memory_order_relaxed);
+    size_t avail = w - r;
+    if (frames > avail) frames = avail;
+    atomic_store_explicit(&g_cap_r, r + frames, memory_order_release);
+    return frames;
 }
 
 /* --- Networking Helpers --- */
@@ -501,9 +512,8 @@ static void* net_worker_func(void* arg) {
     uint64_t last_ping_us = 0;
     char pi_ip[64] = {0};
 
-    /* 64 ms pre-roll ring so initial attack/transient is preserved across handshake */
-    size_t preroll_cap = (size_t)((g_cfg.rate * 64U) / 1000U);
-    if (preroll_cap < 1024U) preroll_cap = 1024U;
+    /* Keep a short pre-roll so startup transients fit inside the latency budget. */
+    size_t preroll_cap = (size_t)((g_cfg.rate * CAP_PRE_ROLL_MS) / 1000U);
     float* preroll = (float*)calloc(preroll_cap * 2U, sizeof(float));
     size_t preroll_w = 0, preroll_count = 0;
 
@@ -529,6 +539,15 @@ static void* net_worker_func(void* arg) {
         }
 
         uint64_t now = now_us();
+        size_t capture_backlog = cap_avail();
+        size_t max_capture_backlog = (size_t)((g_cfg.rate * CAP_MAX_BACKLOG_MS) / 1000U);
+        if (capture_backlog > max_capture_backlog) {
+            size_t skipped = cap_skip_oldest(capture_backlog - max_capture_backlog);
+            if (g_cfg.verbose && skipped > 0) {
+                fprintf(stderr, "[sender] Descartados %zu frames de captura atrasados (cola limitada a %u ms).\n",
+                        skipped, CAP_MAX_BACKLOG_MS);
+            }
+        }
         size_t n_frames = cap_read(read_buf, 1024U);
         bool has_signal = false;
 
@@ -1007,7 +1026,7 @@ int main(int argc, char* argv[]) {
         uint32_t frag_frames = g_cfg.rate / 400U; /* 2.5 ms */
         if (frag_frames < 64U) frag_frames = 64U;
         pa_buffer_attr ba;
-        ba.maxlength = (uint32_t)-1;
+        ba.maxlength = (uint32_t)(((uint64_t)pa_bytes_per_second(&ss) * CAP_MAX_BACKLOG_MS) / 1000U);
         ba.tlength = (uint32_t)-1;
         ba.prebuf = (uint32_t)-1;
         ba.minreq = (uint32_t)-1;

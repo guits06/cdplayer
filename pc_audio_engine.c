@@ -20,6 +20,11 @@
 
 #define PC_RING_FRAMES 16384U
 #define PC_RING_MASK   (PC_RING_FRAMES - 1U)
+#define PC_JITTER_MIN_MS 12U
+#define PC_JITTER_MAX_MS 24U
+#define PC_JITTER_UP_MS   4U
+#define PC_JITTER_DOWN_MS 2U
+#define PC_JITTER_STABLE_US 30000000ULL
 
 typedef struct {
     int32_t data[PC_RING_FRAMES * 2U];
@@ -402,6 +407,8 @@ static void* alsa_tx_thread_func(void* arg) {
     bool primed = false;
     double ema_fill = 0.0;
     int slip_cooldown = 0;
+    unsigned int jitter_target_ms = PC_JITTER_MIN_MS;
+    uint64_t last_jitter_adjust_us = monotonic_us();
 
     while (!atomic_load_explicit(&g_pc.stop_requested, memory_order_relaxed)) {
         if (!atomic_load_explicit(&g_pc.has_audio, memory_order_acquire)) {
@@ -430,7 +437,7 @@ static void* alsa_tx_thread_func(void* arg) {
             }
             open_rate = desired_rate;
             primed = false;
-            ema_fill = (double)((open_rate * 12U) / 1000U);
+            ema_fill = (double)((open_rate * jitter_target_ms) / 1000U);
             slip_cooldown = 0;
             fprintf(stderr, "[pc_audio_engine] ALSA abierto: %s (%s, %u Hz)\n",
                     chosen_dev, is_s16 ? "S16_LE" : "S32_LE", open_rate);
@@ -441,8 +448,20 @@ static void* alsa_tx_thread_func(void* arg) {
         if (chunk_frames < 64U) chunk_frames = 64U;
         if (chunk_frames > 512U) chunk_frames = 512U;
 
-        size_t target_frames = (open_rate * 12U) / 1000U; /* ~12 ms jitter cushion */
-        size_t max_backlog = open_rate / 4U;              /* cap runaway burst at 250 ms */
+        uint64_t now_us = monotonic_us();
+        if (jitter_target_ms > PC_JITTER_MIN_MS &&
+            now_us - last_jitter_adjust_us >= PC_JITTER_STABLE_US) {
+            jitter_target_ms = (jitter_target_ms > PC_JITTER_MIN_MS + PC_JITTER_DOWN_MS)
+                ? jitter_target_ms - PC_JITTER_DOWN_MS
+                : PC_JITTER_MIN_MS;
+            last_jitter_adjust_us = now_us;
+            fprintf(stderr, "[pc_audio_engine] Audio estable; jitter objetivo reducido a %u ms.\n",
+                    jitter_target_ms);
+            fflush(stderr);
+        }
+
+        size_t target_frames = (open_rate * jitter_target_ms) / 1000U;
+        size_t max_backlog = (open_rate * PC_JITTER_MAX_MS) / 1000U;
         size_t avail = ring_avail(&g_pc.ring);
 
         if (avail > max_backlog) {
@@ -462,6 +481,20 @@ static void* alsa_tx_thread_func(void* arg) {
 
         size_t got = 0;
         if (avail == 0) {
+            if (primed) {
+                unsigned int previous_target_ms = jitter_target_ms;
+                if (jitter_target_ms < PC_JITTER_MAX_MS) {
+                    unsigned int next_target_ms = jitter_target_ms + PC_JITTER_UP_MS;
+                    jitter_target_ms = (next_target_ms < PC_JITTER_MAX_MS)
+                        ? next_target_ms
+                        : PC_JITTER_MAX_MS;
+                }
+                last_jitter_adjust_us = now_us;
+                fprintf(stderr,
+                        "[pc_audio_engine] Audio underrun; jitter objetivo %u -> %u ms (máximo %u ms).\n",
+                        previous_target_ms, jitter_target_ms, PC_JITTER_MAX_MS);
+                fflush(stderr);
+            }
             /* Graceful fade-out to prevent click on momentary underrun */
             for (size_t i = 0; i < chunk_frames; i++) {
                 float g = 1.0f - ((float)i / (float)chunk_frames);
