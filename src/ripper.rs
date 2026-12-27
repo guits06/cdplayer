@@ -11,6 +11,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::io::{BufWriter, Write};
 use std::net::UdpSocket;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -20,6 +21,8 @@ use tokio::sync::{mpsc, RwLock};
 
 pub const DEFAULT_CDPLAYER_API_URL: &str = "https://cdplayer-api.nasfurui.es";
 pub const DEFAULT_RIP_BASE_DIR: &str = "/srv/data500gb/CDRIP";
+const RIP_OWNER_UID: u32 = 1000;
+const RIP_OWNER_GID: u32 = 1000;
 const CDDA_SECTOR_BYTES: usize = 2352;
 const BATCH_SECTORS: usize = 16; // 37,632 bytes per read from single-pass rip ring
 const UPLOAD_CHUNK_BYTES: usize = 65536;
@@ -53,6 +56,45 @@ fn cleanup_stale_spool_files() {
             }
         }
     }
+}
+
+fn apply_rip_owner_and_mode(path: &Path, is_dir: bool) {
+    let mode = if is_dir { 0o755 } else { 0o644 };
+    if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)) {
+        tracing::warn!(
+            "[Rip] No se pudieron fijar permisos {:o} en '{}': {}",
+            mode,
+            path.display(),
+            e
+        );
+    }
+    if let Err(e) = std::os::unix::fs::chown(path, Some(RIP_OWNER_UID), Some(RIP_OWNER_GID)) {
+        tracing::warn!(
+            "[Rip] No se pudo fijar propietario {}:{} en '{}': {}",
+            RIP_OWNER_UID,
+            RIP_OWNER_GID,
+            path.display(),
+            e
+        );
+    }
+}
+
+fn ensure_rip_dir_owned(base_dir: &Path, dest_dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dest_dir)?;
+    let mut cur = Some(dest_dir);
+    while let Some(dir) = cur {
+        apply_rip_owner_and_mode(dir, true);
+        if dir == base_dir {
+            break;
+        }
+        cur = dir.parent();
+        if let Some(next) = cur {
+            if !next.starts_with(base_dir) {
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 struct SpooledTrack {
@@ -212,6 +254,61 @@ pub struct VerifiedFlacHeaders {
     pub ar_v1: String,
     pub ar_v2: String,
     pub ar_match: String,
+    pub ar_confidence: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrackOffsetPlan {
+    pub discard_before: u64,
+    pub prepend_zeros: u64,
+    pub read_from_stream: u64,
+    pub append_zeros: u64,
+}
+
+pub fn plan_track_offset(
+    track_idx: usize,
+    total_tracks: usize,
+    expected_pcm_bytes: u64,
+    offset_samples: i32,
+) -> TrackOffsetPlan {
+    let offset_bytes = (offset_samples.unsigned_abs() as u64) * 4;
+    if offset_samples > 0 {
+        let discard_before = if track_idx == 0 {
+            offset_bytes.min(expected_pcm_bytes)
+        } else {
+            0
+        };
+        let append_zeros = if track_idx + 1 == total_tracks {
+            offset_bytes.min(expected_pcm_bytes)
+        } else {
+            0
+        };
+        TrackOffsetPlan {
+            discard_before,
+            prepend_zeros: 0,
+            read_from_stream: expected_pcm_bytes - append_zeros,
+            append_zeros,
+        }
+    } else if offset_samples < 0 {
+        let prepend_zeros = if track_idx == 0 {
+            offset_bytes.min(expected_pcm_bytes)
+        } else {
+            0
+        };
+        TrackOffsetPlan {
+            discard_before: 0,
+            prepend_zeros,
+            read_from_stream: expected_pcm_bytes - prepend_zeros,
+            append_zeros: 0,
+        }
+    } else {
+        TrackOffsetPlan {
+            discard_before: 0,
+            prepend_zeros: 0,
+            read_from_stream: expected_pcm_bytes,
+            append_zeros: 0,
+        }
+    }
 }
 
 pub fn verify_bit_perfect_headers(
@@ -258,6 +355,8 @@ pub fn verify_bit_perfect_headers(
         return Err(format!("Stream no alineado a sector CDDA (x-sector-aligned='{}')", aligned));
     }
 
+    let ar_confidence = get_h("x-accuraterip-confidence").parse::<u32>().unwrap_or(0);
+
     Ok(VerifiedFlacHeaders {
         pcm_bytes,
         pcm_sha256: remote_sha,
@@ -265,6 +364,7 @@ pub fn verify_bit_perfect_headers(
         ar_v1: get_h("x-accuraterip-v1"),
         ar_v2: get_h("x-accuraterip-v2"),
         ar_match: get_h("x-accuraterip-match"),
+        ar_confidence,
     })
 }
 
@@ -402,6 +502,7 @@ struct RipJobSnapshot {
     disc_toc: Option<DiscTocPayload>,
     dest_dir: PathBuf,
     total_sectors: u64,
+    drive_offset_samples: i32,
 }
 
 async fn check_api_health_rtt() -> Result<u128, String> {
@@ -434,6 +535,13 @@ pub async fn start_rip_job(
     }
 
     let rtt_ms = check_api_health_rtt().await?;
+    let drive_dev = crate::hardware::get_cd_device();
+    let drive_offset_samples = crate::hardware::detect_drive_read_offset(&drive_dev);
+    tracing::info!(
+        "[Rip] Unidad óptica {} -> offset de lectura AccurateRip {:+} muestras",
+        drive_dev,
+        drive_offset_samples
+    );
 
     let (job, cancel_flag, first_track_num) = {
         let mut s = state_ref.write().await;
@@ -520,6 +628,7 @@ pub async fn start_rip_job(
             disc_toc,
             dest_dir,
             total_sectors,
+            drive_offset_samples,
         };
         (snap, flag, first_t)
     };
@@ -553,7 +662,12 @@ async fn run_rip_pipeline(
     job: RipJobSnapshot,
     cancel_flag: Arc<AtomicBool>,
 ) {
-    if let Err(e) = tokio::fs::create_dir_all(&job.dest_dir).await {
+    let base_dir = rip_base_dir();
+    let dest_dir_init = job.dest_dir.clone();
+    let dir_res = tokio::task::spawn_blocking(move || ensure_rip_dir_owned(&base_dir, &dest_dir_init))
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())));
+    if let Err(e) = dir_res {
         cancel_flag.store(true, Ordering::SeqCst);
         unsafe {
             cdda_ffi::cdda_rip_stop();
@@ -574,7 +688,9 @@ async fn run_rip_pipeline(
 
     // Stage 1: Single-pass sequential spooler draining cdda_rip_read() into /dev/shm tmpfs
     let spool_tracks = job.tracks.clone();
+    let total_tracks = spool_tracks.len();
     let total_disc_sectors = job.total_sectors.max(1);
+    let job_offset_samples = job.drive_offset_samples;
     let spool_state = state_ref.clone();
     let spool_cancel = cancel_flag.clone();
     let spool_uploading = uploading_flag.clone();
@@ -584,6 +700,7 @@ async fn run_rip_pipeline(
 
     let spool_handle = tokio::task::spawn_blocking(move || {
         let mut buf = vec![0u8; BATCH_SECTORS * CDDA_SECTOR_BYTES];
+        let zero_chunk = [0u8; 4096];
         let mut total_bytes_read: u64 = 0;
 
         for (idx, trk) in spool_tracks.into_iter().enumerate() {
@@ -595,6 +712,7 @@ async fn run_rip_pipeline(
                 continue;
             }
             let expected_pcm_bytes = track_sectors * (CDDA_SECTOR_BYTES as u64);
+            let plan = plan_track_offset(idx, total_tracks, expected_pcm_bytes, job_offset_samples);
 
             rt_handle.block_on(async {
                 let mut s = spool_state.write().await;
@@ -627,11 +745,74 @@ async fn run_rip_pipeline(
             let mut track_bytes_read: u64 = 0;
             let mut last_ui_update = Instant::now() - Duration::from_secs(1);
 
-            while track_bytes_read < expected_pcm_bytes {
+            // Step A: Discard leading samples for positive AccurateRip drive read offset
+            let mut discarded: u64 = 0;
+            while discarded < plan.discard_before {
                 if spool_cancel.load(Ordering::SeqCst) {
                     return;
                 }
-                let remaining_bytes = expected_pcm_bytes - track_bytes_read;
+                let want = (plan.discard_before - discarded).min(buf.len() as u64) as i32;
+                let got = unsafe { cdda_ffi::cdda_rip_read(buf.as_mut_ptr(), want, 500) };
+                if got == -2 {
+                    continue;
+                }
+                if got == 0 {
+                    if spool_cancel.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let _ = spool_tx.blocking_send(Err((
+                        Some(idx),
+                        format!(
+                            "EOF prematuro descartando offset en pista {:02} ({}/{} B)",
+                            trk.track, discarded, plan.discard_before
+                        ),
+                    )));
+                    return;
+                }
+                if got < 0 {
+                    if spool_cancel.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let mut msg_buf = vec![0 as std::ffi::c_char; 256];
+                    let err_code = unsafe {
+                        cdda_ffi::cdda_rip_get_error(msg_buf.as_mut_ptr(), msg_buf.len() as i32)
+                    };
+                    let c_msg = cdda_ffi::c_char_to_string(&msg_buf);
+                    let err_msg = if !c_msg.is_empty() {
+                        c_msg
+                    } else {
+                        format!("Error de lectura óptica (código {})", err_code)
+                    };
+                    let _ = spool_tx.blocking_send(Err((Some(idx), err_msg)));
+                    return;
+                }
+                discarded += got as u64;
+            }
+
+            // Step B: Prepend silence for negative AccurateRip drive read offset
+            let mut prepended: u64 = 0;
+            while prepended < plan.prepend_zeros {
+                let n = (plan.prepend_zeros - prepended).min(zero_chunk.len() as u64) as usize;
+                hasher.update(&zero_chunk[..n]);
+                if let Err(e) = writer.write_all(&zero_chunk[..n]) {
+                    let _ = spool_tx.blocking_send(Err((
+                        Some(idx),
+                        format!("Error escribiendo padding inicial PCM: {}", e),
+                    )));
+                    return;
+                }
+                prepended += n as u64;
+                track_bytes_read += n as u64;
+                total_bytes_read += n as u64;
+            }
+
+            // Step C: Read exact continuous audio bytes from single-pass rip ring
+            let target_after_read = plan.prepend_zeros + plan.read_from_stream;
+            while track_bytes_read < target_after_read {
+                if spool_cancel.load(Ordering::SeqCst) {
+                    return;
+                }
+                let remaining_bytes = target_after_read - track_bytes_read;
                 let want = remaining_bytes.min(buf.len() as u64) as i32;
                 let got = unsafe { cdda_ffi::cdda_rip_read(buf.as_mut_ptr(), want, 500) };
 
@@ -707,7 +888,7 @@ async fn run_rip_pipeline(
                 total_bytes_read += n as u64;
 
                 if last_ui_update.elapsed() >= Duration::from_millis(350)
-                    || track_bytes_read >= expected_pcm_bytes
+                    || track_bytes_read >= target_after_read
                 {
                     last_ui_update = Instant::now();
                     let tr_pct =
@@ -733,6 +914,31 @@ async fn run_rip_pipeline(
                         };
                     });
                 }
+            }
+
+            // Step D: Append trailing silence for positive AccurateRip drive read offset
+            let mut appended: u64 = 0;
+            while appended < plan.append_zeros {
+                let n = (plan.append_zeros - appended).min(zero_chunk.len() as u64) as usize;
+                hasher.update(&zero_chunk[..n]);
+                if let Err(e) = writer.write_all(&zero_chunk[..n]) {
+                    let _ = spool_tx.blocking_send(Err((
+                        Some(idx),
+                        format!("Error escribiendo padding final PCM: {}", e),
+                    )));
+                    return;
+                }
+                appended += n as u64;
+                total_bytes_read += n as u64;
+            }
+            if plan.append_zeros > 0 {
+                let total_sectors_read = total_bytes_read as f64 / CDDA_SECTOR_BYTES as f64;
+                let disc_pct = (total_sectors_read * 100.0 / total_disc_sectors as f64).clamp(0.0, 100.0);
+                rt_handle.block_on(async {
+                    let mut s = spool_state.write().await;
+                    s.rip.track_pct = 100.0;
+                    s.rip.disc_pct = disc_pct;
+                });
             }
 
             if let Err(e) = writer.flush() {
@@ -766,7 +972,11 @@ async fn run_rip_pipeline(
     let mut total_flac_bytes: u64 = 0;
     let mut ar_checked: i32 = 0;
     let mut ar_ok: i32 = 0;
+    let mut ar_mismatches: i32 = 0;
+    let mut ar_not_found: i32 = 0;
     let mut ar_any_skipped = false;
+    let mut ar_min_conf: u32 = 0;
+    let mut ar_last_ver = String::new();
 
     while let Some(msg) = spool_rx.recv().await {
         if cancel_flag.load(Ordering::SeqCst) {
@@ -1027,6 +1237,8 @@ async fn run_rip_pipeline(
             return;
         }
         drop(out_file);
+        let tmp_own = tmp_path.clone();
+        let _ = tokio::task::spawn_blocking(move || apply_rip_owner_and_mode(&tmp_own, false)).await;
 
         if let Err(e) = tokio::fs::rename(&tmp_path, &final_path).await {
             let _ = tokio::fs::remove_file(&tmp_path).await;
@@ -1051,30 +1263,65 @@ async fn run_rip_pipeline(
         let free_gb = nfs_free_gb(&job.dest_dir);
 
         let track_verified = verified.ar_match == "v2" || verified.ar_match == "v1";
-        if track_verified {
-            ar_checked += 1;
-            ar_ok += 1;
-        } else if verified.ar_match == "mismatch" {
-            ar_checked += 1;
-        } else {
-            ar_any_skipped = true;
+        match verified.ar_match.as_str() {
+            "v2" | "v1" => {
+                ar_checked += 1;
+                ar_ok += 1;
+                ar_last_ver = verified.ar_match.clone();
+                if verified.ar_confidence > 0 {
+                    ar_min_conf = if ar_min_conf == 0 {
+                        verified.ar_confidence
+                    } else {
+                        ar_min_conf.min(verified.ar_confidence)
+                    };
+                }
+            }
+            "mismatch" => {
+                ar_checked += 1;
+                ar_mismatches += 1;
+            }
+            "not_found" => {
+                ar_not_found += 1;
+            }
+            _ => {
+                ar_any_skipped = true;
+            }
         }
 
-        let ar_label = if ar_checked > 0 {
-            format!("{}/{} verificadas", ar_ok, ar_checked)
+        let ar_label = if ar_checked > 0 && ar_mismatches == 0 {
+            if ar_min_conf > 0 {
+                format!(
+                    "AR{} · conf. {} · off {:+}",
+                    ar_last_ver, ar_min_conf, job.drive_offset_samples
+                )
+            } else {
+                format!(
+                    "AR{} verificada · off {:+}",
+                    ar_last_ver, job.drive_offset_samples
+                )
+            }
+        } else if ar_checked > 0 {
+            format!(
+                "{} ok · {} dif. · off {:+}",
+                ar_ok, ar_mismatches, job.drive_offset_samples
+            )
+        } else if ar_not_found > 0 {
+            format!("No en BD AccurateRip · off {:+}", job.drive_offset_samples)
         } else if ar_any_skipped {
-            "CRC ok · sin BD".to_string()
+            "CRC ok · sin TOC".to_string()
         } else {
             "Pendiente".to_string()
         };
 
         tracing::info!(
-            "[Rip] Pista {:02} guardada bit-perfect: {} ({} B FLAC, MD5={}, AR={})",
+            "[Rip] Pista {:02} guardada bit-perfect: {} ({} B FLAC, MD5={}, AR={} conf={} off={:+})",
             track_num,
             final_path.display(),
             track_flac_bytes,
             verified.flac_md5,
-            verified.ar_match
+            verified.ar_match,
+            verified.ar_confidence,
+            job.drive_offset_samples
         );
 
         let mut s = state_ref.write().await;
@@ -1197,16 +1444,56 @@ mod tests {
         h.insert("x-sector-aligned", HeaderValue::from_static("true"));
         h.insert("x-accuraterip-v1", HeaderValue::from_static("e3bdc60f"));
         h.insert("x-accuraterip-v2", HeaderValue::from_static("a4fe22d7"));
-        h.insert("x-accuraterip-match", HeaderValue::from_static("skipped"));
+        h.insert("x-accuraterip-match", HeaderValue::from_static("v2"));
+        h.insert("x-accuraterip-confidence", HeaderValue::from_static("10"));
 
         let ok = verify_bit_perfect_headers(&h, 882000, sha).expect("should match");
         assert_eq!(ok.flac_md5, md5);
-        assert_eq!(ok.ar_match, "skipped");
+        assert_eq!(ok.ar_match, "v2");
+        assert_eq!(ok.ar_confidence, 10);
 
         assert!(verify_bit_perfect_headers(&h, 882004, sha).is_err());
         assert!(verify_bit_perfect_headers(&h, 882000, "ffff").is_err());
         h.insert("x-sector-aligned", HeaderValue::from_static("false"));
         assert!(verify_bit_perfect_headers(&h, 882000, sha).is_err());
+    }
+
+    #[test]
+    fn plan_track_offset_preserves_total_bytes_for_positive_zero_and_negative_offsets() {
+        let track_lens = [2352u64 * 10, 2352u64 * 8, 2352u64 * 12];
+        let total_disc_bytes: u64 = track_lens.iter().sum();
+
+        for off in [103i32, 0i32, -103i32] {
+            // Single-track disc
+            let single = plan_track_offset(0, 1, track_lens[0], off);
+            assert_eq!(
+                single.prepend_zeros + single.read_from_stream + single.append_zeros,
+                track_lens[0]
+            );
+            if off >= 0 {
+                assert_eq!(single.discard_before + single.read_from_stream, track_lens[0]);
+            } else {
+                let pad = (off.unsigned_abs() as u64) * 4;
+                assert_eq!(single.discard_before + single.read_from_stream + pad, track_lens[0]);
+            }
+
+            // Multi-track disc
+            let mut consumed = 0u64;
+            let mut produced = 0u64;
+            for (i, &len) in track_lens.iter().enumerate() {
+                let p = plan_track_offset(i, track_lens.len(), len, off);
+                assert_eq!(p.prepend_zeros + p.read_from_stream + p.append_zeros, len);
+                consumed += p.discard_before + p.read_from_stream;
+                produced += p.prepend_zeros + p.read_from_stream + p.append_zeros;
+            }
+            assert_eq!(produced, total_disc_bytes);
+            if off >= 0 {
+                assert_eq!(consumed, total_disc_bytes);
+            } else {
+                let pad = (off.unsigned_abs() as u64) * 4;
+                assert_eq!(consumed + pad, total_disc_bytes);
+            }
+        }
     }
 
     #[test]

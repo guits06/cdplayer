@@ -2560,7 +2560,10 @@ static void draw_rip(SDL_Renderer* r, const UiFonts& f, const PlayerData& p,
         cell(r, f, 2, "Formato", rd.format_label.empty() ? "FLAC -8" : rd.format_label, "");
         cell(r, f, 3, "Espacio libre", format_gb(rd.nfs_free_gb) + " GB", "en el servidor");
         cell(r, f, 4, "Integridad", rd.integrity_label.empty() ? "Pendiente" : rd.integrity_label, "");
-        cell(r, f, 5, "AccurateRip", std::to_string(rd.accuraterip_ok) + " de " + std::to_string(rd.accuraterip_checked), rd.accuraterip_label);
+        std::string ar_val = (rd.accuraterip_checked > 0)
+            ? (std::to_string(rd.accuraterip_ok) + " de " + std::to_string(rd.accuraterip_checked))
+            : (rd.completed_tracks > 0 ? "Sin registro" : "Pendiente");
+        cell(r, f, 5, "AccurateRip", ar_val, rd.accuraterip_label);
         cell(r, f, 6, "VPS", rd.server_label.empty() ? "Sin datos" : rd.server_label, "");
         cell(r, f, 7, "Buffer óptico", std::to_string(std::clamp(p.buffer_fill_pct, 0, 100)) + " %", "de la lectura");
         text(r, f.small, rd.rip_error.empty() ? "Destino" : "Error", UI_INK, 32, 420);
@@ -2628,7 +2631,8 @@ static void draw_rip(SDL_Renderer* r, const UiFonts& f, const PlayerData& p,
         std::string title = i < (int)p.tracks.size() ? p.tracks[i].title : "Pista " + std::to_string(track_num);
         text(r, f.body, title, fg, is_cur ? 548 : 528, y + 14, is_cur ? 176 : 196);
         std::string mark = active ? std::to_string((int)rd.track_pct) + " %" : st == "error" ? "Error"
-                         : (st == "verified" || st == "done" || i < rd.completed_tracks) ? "Lista" : "";
+                         : st == "verified" ? "AR OK"
+                         : (st == "done" || i < rd.completed_tracks) ? "Lista" : "";
         text(r, f.body, mark, fg, 784, y + 14, 0, true);
         if (!locked) g_hits.push_back({{480, y, 320, 48}, A_TRACK, track_num});
     }
