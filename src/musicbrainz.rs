@@ -65,12 +65,26 @@ struct RawMbMedium {
 }
 
 #[derive(Deserialize)]
+struct RawMbReleaseGroup {
+    id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawMbCoverArtArchive {
+    front: Option<bool>,
+}
+
+#[derive(Deserialize)]
 struct RawMbRelease {
     id: Option<String>,
     title: Option<String>,
     date: Option<String>,
     #[serde(rename = "artist-credit")]
     artist_credit: Option<Vec<RawArtistCredit>>,
+    #[serde(rename = "release-group")]
+    release_group: Option<RawMbReleaseGroup>,
+    #[serde(rename = "cover-art-archive")]
+    cover_art_archive: Option<RawMbCoverArtArchive>,
     media: Option<Vec<RawMbMedium>>,
 }
 
@@ -110,7 +124,7 @@ pub async fn query_musicbrainz(
         mb_offsets.join("+")
     );
     let url = format!(
-        "https://musicbrainz.org/ws/2/discid/-?toc={}&fmt=json&inc=artist-credits+recordings",
+        "https://musicbrainz.org/ws/2/discid/-?toc={}&fmt=json&inc=artist-credits+recordings+release-groups",
         urlencoding::encode(&toc_str)
     );
 
@@ -278,7 +292,24 @@ pub async fn query_musicbrainz(
                                     duration_diff = 99999;
                                 }
 
-                                let cover_url = if !rel_id.is_empty() {
+                                let has_rel_front = rel
+                                    .cover_art_archive
+                                    .as_ref()
+                                    .and_then(|c| c.front)
+                                    .unwrap_or(false);
+                                let rg_id = rel
+                                    .release_group
+                                    .as_ref()
+                                    .and_then(|g| g.id.as_deref())
+                                    .unwrap_or("");
+                                let cover_url = if has_rel_front && !rel_id.is_empty() {
+                                    format!("https://coverartarchive.org/release/{}/front-250", rel_id)
+                                } else if !rg_id.is_empty() {
+                                    format!(
+                                        "https://coverartarchive.org/release-group/{}/front-250",
+                                        rg_id
+                                    )
+                                } else if !rel_id.is_empty() {
                                     format!("https://coverartarchive.org/release/{}/front-250", rel_id)
                                 } else {
                                     String::new()
@@ -320,6 +351,549 @@ pub async fn query_musicbrainz(
     MusicBrainzResponse {
         error: Some(last_err),
         releases: Vec::new(),
+    }
+}
+
+#[derive(Deserialize)]
+struct DeezerArtist {
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DeezerAlbum {
+    title: Option<String>,
+    cover_big: Option<String>,
+    cover_xl: Option<String>,
+    cover_medium: Option<String>,
+    artist: Option<DeezerArtist>,
+}
+
+#[derive(Deserialize)]
+struct DeezerAlbumSearchResp {
+    data: Option<Vec<DeezerAlbum>>,
+}
+
+#[derive(Deserialize)]
+struct DeezerTrack {
+    title: Option<String>,
+    artist: Option<DeezerArtist>,
+    album: Option<DeezerAlbum>,
+}
+
+#[derive(Deserialize)]
+struct DeezerTrackSearchResp {
+    data: Option<Vec<DeezerTrack>>,
+}
+
+#[derive(Deserialize)]
+struct ItunesItem {
+    #[serde(rename = "artistName")]
+    artist_name: Option<String>,
+    #[serde(rename = "collectionName")]
+    collection_name: Option<String>,
+    #[serde(rename = "trackName")]
+    track_name: Option<String>,
+    #[serde(rename = "artworkUrl100")]
+    artwork_url_100: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ItunesSearchResp {
+    results: Option<Vec<ItunesItem>>,
+}
+
+fn is_noise_tag(tag_inner: &str) -> bool {
+    let lower = tag_inner.trim().to_ascii_lowercase();
+    const KEYWORDS: &[&str] = &[
+        "remaster",
+        "official",
+        "audio",
+        "lyric",
+        "video",
+        "feat.",
+        "feat ",
+        "ft.",
+        "ft ",
+        "mv",
+        "hd",
+        "4k",
+        "explicit",
+        "clean",
+        "bonus",
+        "deluxe",
+        "edition",
+        "version",
+        "visualizer",
+    ];
+    KEYWORDS.iter().any(|kw| lower.contains(kw))
+}
+
+pub fn clean_cover_query(s: &str) -> String {
+    let mut out = s.trim().to_string();
+    loop {
+        let trimmed = out.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.ends_with(" - topic") && trimmed.len() > 8 {
+            out = trimmed[..trimmed.len() - 8].trim().to_string();
+            continue;
+        }
+        if trimmed.ends_with(']') {
+            if let Some(open) = trimmed.rfind('[') {
+                if open > 0 {
+                    out = trimmed[..open].trim().to_string();
+                    continue;
+                }
+            }
+        }
+        if trimmed.ends_with(')') {
+            if let Some(open) = trimmed.rfind('(') {
+                if open > 0 && is_noise_tag(&trimmed[open + 1..trimmed.len() - 1]) {
+                    out = trimmed[..open].trim().to_string();
+                    continue;
+                }
+            }
+        }
+        out = trimmed.to_string();
+        break;
+    }
+    out
+}
+
+pub fn norm_cover_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = true;
+    for ch in s.chars() {
+        let mapped = match ch {
+            '!' | '?' | '-' | '\'' | '"' | '.' | ',' | ':' | ';' | '(' | ')' | '[' | ']' | '/'
+            | '&' | '_' => ' ',
+            other => other,
+        };
+        if mapped.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            for lc in mapped.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn score_pair(want: &str, cand: &str) -> i32 {
+    if want.is_empty() || cand.is_empty() {
+        return 0;
+    }
+    if want == cand {
+        return 60;
+    }
+    if want.chars().count() >= 2
+        && cand.chars().count() >= 2
+        && (cand.contains(want) || want.contains(cand))
+    {
+        return 35;
+    }
+    0
+}
+
+pub fn score_cover_match(
+    want_artist: &str,
+    want_album: &str,
+    want_track: &str,
+    cand_artist: &str,
+    cand_album: &str,
+    cand_track: &str,
+) -> i32 {
+    let wa = norm_cover_str(want_artist);
+    let wb = norm_cover_str(want_album);
+    let wt = norm_cover_str(want_track);
+    let ca = norm_cover_str(cand_artist);
+    let cb = norm_cover_str(cand_album);
+    let ct = norm_cover_str(cand_track);
+
+    score_pair(&wa, &ca) + score_pair(&wb, &cb) + score_pair(&wt, &ct)
+}
+
+pub fn itunes_artwork_to_size(url: &str, compact: bool) -> String {
+    let target = if compact { "250x250bb" } else { "500x500bb" };
+    for pat in ["100x100bb", "60x60bb", "30x30bb"] {
+        if url.contains(pat) {
+            return url.replace(pat, target);
+        }
+    }
+    url.to_string()
+}
+
+#[cfg(test)]
+pub fn itunes_artwork_to_500(url: &str) -> String {
+    itunes_artwork_to_size(url, false)
+}
+
+fn pick_deezer_cover(album: &DeezerAlbum, compact: bool) -> String {
+    if compact {
+        album
+            .cover_medium
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| album.cover_big.as_deref().filter(|s| !s.is_empty()))
+            .or_else(|| album.cover_xl.as_deref().filter(|s| !s.is_empty()))
+            .unwrap_or_default()
+            .to_string()
+    } else {
+        album
+            .cover_big
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| album.cover_xl.as_deref().filter(|s| !s.is_empty()))
+            .or_else(|| album.cover_medium.as_deref().filter(|s| !s.is_empty()))
+            .unwrap_or_default()
+            .to_string()
+    }
+}
+
+fn accept_album_candidate(want_artist: &str, want_album: &str, cand_album: &str, score: i32) -> bool {
+    let wa = norm_cover_str(want_artist);
+    let wb = norm_cover_str(want_album);
+    let cb = norm_cover_str(cand_album);
+    if !wa.is_empty() && !wb.is_empty() {
+        score >= 70 || (score >= 60 && wb == cb && wb.chars().count() >= 5)
+    } else if !wb.is_empty() {
+        score >= 60
+    } else {
+        false
+    }
+}
+
+fn accept_track_candidate(want_artist: &str, want_track: &str, cand_track: &str, score: i32) -> bool {
+    let wa = norm_cover_str(want_artist);
+    let wt = norm_cover_str(want_track);
+    let ct = norm_cover_str(cand_track);
+    if !wa.is_empty() && !wt.is_empty() {
+        score >= 70 || (score >= 60 && wt == ct && wt.chars().count() >= 5)
+    } else if !wt.is_empty() {
+        score >= 60
+    } else {
+        false
+    }
+}
+
+async fn try_itunes_cover(
+    client: &reqwest::Client,
+    artist_q: &str,
+    album_q: &str,
+    track_q: &str,
+    country: Option<&str>,
+    compact: bool,
+) -> Option<String> {
+    let (entity, term, is_album) = if !album_q.is_empty() {
+        let q = if artist_q.is_empty() {
+            album_q.to_string()
+        } else {
+            format!("{} {}", artist_q, album_q)
+        };
+        ("album", q, true)
+    } else if !track_q.is_empty() {
+        let q = if artist_q.is_empty() {
+            track_q.to_string()
+        } else {
+            format!("{} {}", artist_q, track_q)
+        };
+        ("song", q, false)
+    } else {
+        return None;
+    };
+
+    let country_param = country
+        .map(|c| format!("&country={}", urlencoding::encode(c)))
+        .unwrap_or_default();
+    let url = format!(
+        "https://itunes.apple.com/search?entity={}&limit=6{}&term={}",
+        entity,
+        country_param,
+        urlencoding::encode(&term)
+    );
+
+    let resp = client.get(&url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = resp.json::<ItunesSearchResp>().await.ok()?;
+    let items = body.results.unwrap_or_default();
+
+    let mut best_score = 0;
+    let mut best_url = String::new();
+    for item in items {
+        let art_url = item.artwork_url_100.unwrap_or_default();
+        if art_url.is_empty() {
+            continue;
+        }
+        let cand_artist = item.artist_name.unwrap_or_default();
+        let cand_album = item.collection_name.unwrap_or_default();
+        let cand_track = item.track_name.unwrap_or_default();
+        let score = if is_album {
+            score_cover_match(artist_q, album_q, "", &cand_artist, &cand_album, "")
+        } else {
+            score_cover_match(artist_q, album_q, track_q, &cand_artist, &cand_album, &cand_track)
+        };
+        let accepted = if is_album {
+            accept_album_candidate(artist_q, album_q, &cand_album, score)
+        } else {
+            accept_track_candidate(artist_q, track_q, &cand_track, score)
+        };
+        if accepted && score > best_score {
+            best_score = score;
+            best_url = itunes_artwork_to_size(&art_url, compact);
+        }
+    }
+
+    if best_url.is_empty() {
+        None
+    } else {
+        Some(best_url)
+    }
+}
+
+pub async fn resolve_cover_art_url(
+    artist: &str,
+    album: &str,
+    track: &str,
+    fallback_caa_url: &str,
+) -> String {
+    resolve_cover_art_url_sized(artist, album, track, fallback_caa_url, false).await
+}
+
+pub async fn resolve_cover_art_url_sized(
+    artist: &str,
+    album: &str,
+    track: &str,
+    fallback_caa_url: &str,
+    compact: bool,
+) -> String {
+    let artist_q = clean_cover_query(artist);
+    let album_q = clean_cover_query(album);
+    let track_q = clean_cover_query(track);
+
+    let client = reqwest::Client::builder()
+        .user_agent("RpiCdPlayer/1.0 (https://github.com/guillewan2/cdplayer)")
+        .timeout(std::time::Duration::from_secs(5))
+        .build();
+
+    if let Ok(client) = client {
+        // Provider 1: Deezer Album Search
+        if !album_q.is_empty() {
+            let query = if artist_q.is_empty() {
+                album_q.clone()
+            } else {
+                format!("{} {}", artist_q, album_q)
+            };
+            let url = format!(
+                "https://api.deezer.com/search/album?limit=6&q={}",
+                urlencoding::encode(&query)
+            );
+            if let Ok(resp) = client.get(&url).send().await {
+                if resp.status().is_success() {
+                    if let Ok(body) = resp.json::<DeezerAlbumSearchResp>().await {
+                        let mut best_score = 0;
+                        let mut best_url = String::new();
+                        for cand in body.data.unwrap_or_default() {
+                            let cand_url = pick_deezer_cover(&cand, compact);
+                            if cand_url.is_empty() {
+                                continue;
+                            }
+                            let cand_album = cand.title.unwrap_or_default();
+                            let cand_artist = cand
+                                .artist
+                                .and_then(|a| a.name)
+                                .unwrap_or_default();
+                            let score = score_cover_match(
+                                &artist_q,
+                                &album_q,
+                                "",
+                                &cand_artist,
+                                &cand_album,
+                                "",
+                            );
+                            if accept_album_candidate(&artist_q, &album_q, &cand_album, score)
+                                && score > best_score
+                            {
+                                best_score = score;
+                                best_url = cand_url;
+                            }
+                        }
+                        if !best_url.is_empty() {
+                            return best_url;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Provider 2: Deezer Track Search
+        if !track_q.is_empty() {
+            let query = if artist_q.is_empty() {
+                track_q.clone()
+            } else {
+                format!("{} {}", artist_q, track_q)
+            };
+            let url = format!(
+                "https://api.deezer.com/search/track?limit=6&q={}",
+                urlencoding::encode(&query)
+            );
+            if let Ok(resp) = client.get(&url).send().await {
+                if resp.status().is_success() {
+                    if let Ok(body) = resp.json::<DeezerTrackSearchResp>().await {
+                        let mut best_score = 0;
+                        let mut best_url = String::new();
+                        for cand in body.data.unwrap_or_default() {
+                            let Some(alb) = cand.album.as_ref() else {
+                                continue;
+                            };
+                            let cand_url = pick_deezer_cover(alb, compact);
+                            if cand_url.is_empty() {
+                                continue;
+                            }
+                            let cand_track = cand.title.unwrap_or_default();
+                            let cand_artist = cand
+                                .artist
+                                .and_then(|a| a.name)
+                                .unwrap_or_default();
+                            let cand_album = alb.title.clone().unwrap_or_default();
+                            let score = score_cover_match(
+                                &artist_q,
+                                &album_q,
+                                &track_q,
+                                &cand_artist,
+                                &cand_album,
+                                &cand_track,
+                            );
+                            if accept_track_candidate(&artist_q, &track_q, &cand_track, score)
+                                && score > best_score
+                            {
+                                best_score = score;
+                                best_url = cand_url;
+                            }
+                        }
+                        if !best_url.is_empty() {
+                            return best_url;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Provider 3: iTunes Search API (default store, then country=jp)
+        if let Some(url) =
+            try_itunes_cover(&client, &artist_q, &album_q, &track_q, None, compact).await
+        {
+            return url;
+        }
+        if let Some(url) =
+            try_itunes_cover(&client, &artist_q, &album_q, &track_q, Some("jp"), compact).await
+        {
+            return url;
+        }
+    }
+
+    // Provider 4: Cover Art Archive fallback
+    fallback_caa_url.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_cover_query_strips_topic_and_noise_tags() {
+        assert_eq!(clean_cover_query("Anri - Topic"), "Anri");
+        assert_eq!(
+            clean_cover_query("CAT'S EYE (Official Audio) [Remastered]"),
+            "CAT'S EYE"
+        );
+        assert_eq!(clean_cover_query("Timely!! (2009 Remaster)"), "Timely!!");
+        assert_eq!(
+            clean_cover_query("Track Name (feat. Someone)"),
+            "Track Name"
+        );
+    }
+
+    #[test]
+    fn score_cover_match_prefers_exact_and_rejects_false_positives() {
+        let good = score_cover_match("Anri", "Timely!!", "", "Anri", "Timely!!", "");
+        assert!(accept_album_candidate("Anri", "Timely!!", "Timely!!", good));
+
+        let bad = score_cover_match(
+            "Anri",
+            "Timely!!",
+            "",
+            "Tin Pan Annie",
+            "Family Christmas",
+            "",
+        );
+        assert!(!accept_album_candidate(
+            "Anri",
+            "Timely!!",
+            "Family Christmas",
+            bad
+        ));
+
+        let serani = score_cover_match(
+            "Serani Poji",
+            "One-room survival",
+            "",
+            "Serani Poji",
+            "one-room survival",
+            "",
+        );
+        assert!(accept_album_candidate(
+            "Serani Poji",
+            "One-room survival",
+            "one-room survival",
+            serani
+        ));
+
+        let jp_artist = score_cover_match("Anri", "Timely!!", "", "杏里", "Timely!!", "");
+        assert!(accept_album_candidate(
+            "Anri",
+            "Timely!!",
+            "Timely!!",
+            jp_artist
+        ));
+
+        let ytm_artist = clean_cover_query("Serani Poji - Topic");
+        let ytm_track = clean_cover_query("Pipo Password (Official Audio)");
+        let ytm_score = score_cover_match(
+            &ytm_artist,
+            "",
+            &ytm_track,
+            "Serani Poji",
+            "one-room survival",
+            "Pipo Password",
+        );
+        assert!(accept_track_candidate(
+            &ytm_artist,
+            &ytm_track,
+            "Pipo Password",
+            ytm_score
+        ));
+    }
+
+    #[test]
+    fn itunes_artwork_upgrades_resolution() {
+        assert_eq!(
+            itunes_artwork_to_500("https://is1-ssl.mzstatic.com/image/thumb/a/100x100bb.jpg"),
+            "https://is1-ssl.mzstatic.com/image/thumb/a/500x500bb.jpg"
+        );
+        assert_eq!(
+            itunes_artwork_to_500("https://is1-ssl.mzstatic.com/image/thumb/a/60x60bb.jpg"),
+            "https://is1-ssl.mzstatic.com/image/thumb/a/500x500bb.jpg"
+        );
+        assert_eq!(
+            itunes_artwork_to_500("https://is1-ssl.mzstatic.com/image/thumb/a/30x30bb.jpg"),
+            "https://is1-ssl.mzstatic.com/image/thumb/a/500x500bb.jpg"
+        );
     }
 }
 

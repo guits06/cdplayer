@@ -42,7 +42,14 @@
 
 static std::mutex g_cover_mutex;
 static std::string g_cover_bytes;
+static bool g_cover_bytes_bt = false;
+static std::string g_cover_bytes_url;
 static std::atomic<int> g_cover_gen{0};
+
+static std::mutex g_cover_req_mutex;
+static std::condition_variable g_cover_req_cv;
+static std::string g_cover_req_url;
+static bool g_cover_req_bt = false;
 
 // --- THEME PALETTES & DYNAMIC COVER COLOR EXTRACTION ---
 struct ThemePalette {
@@ -229,29 +236,39 @@ static ThemePalette extract_palette_from_surface(SDL_Surface* surf, const ThemeP
 static ThemePalette g_theme_cur = make_palette_cd_default();
 static ThemePalette g_theme_target = make_palette_cd_default();
 
-// --- CATPPUCCIN MOCHA PALETTE (DAC & Volume screens) ---
-static const SDL_Color CTP_BASE      = {0x1E, 0x1E, 0x2E, 0xFF};
-static const SDL_Color CTP_MANTLE    = {0x18, 0x18, 0x25, 0xFF};
-static const SDL_Color CTP_CRUST     = {0x11, 0x11, 0x1B, 0xFF};
-static const SDL_Color CTP_SURFACE0  = {0x31, 0x32, 0x44, 0xFF};
-static const SDL_Color CTP_SURFACE1  = {0x45, 0x47, 0x5A, 0xFF};
-static const SDL_Color CTP_SURFACE2  = {0x58, 0x5B, 0x70, 0xFF};
-static const SDL_Color CTP_OVERLAY0  = {0x6C, 0x70, 0x86, 0xFF};
-static const SDL_Color CTP_SUBTEXT0  = {0xA6, 0xAD, 0xC8, 0xFF};
-static const SDL_Color CTP_TEXT      = {0xCD, 0xD6, 0xF4, 0xFF};
-static const SDL_Color CTP_LAVENDER  = {0xB4, 0xBE, 0xFE, 0xFF};
-static const SDL_Color CTP_BLUE      = {0x89, 0xB4, 0xFA, 0xFF};
-static const SDL_Color CTP_GREEN     = {0xA6, 0xE3, 0xA1, 0xFF};
-static const SDL_Color CTP_RED       = {0xF3, 0x8B, 0xA8, 0xFF};
-static const SDL_Color CTP_PEACH     = {0xFA, 0xB3, 0x87, 0xFF};
-static const SDL_Color CTP_MAUVE     = {0xCB, 0xA6, 0xF7, 0xFF};
-
 // --- DATA STRUCTURES ---
 struct TrackInfo {
     int track_num = 1;
     double duration = 0.0;
     std::string title;
     std::string artist;
+};
+
+struct RipData {
+    bool active = false;
+    std::string rip_status = "idle";
+    std::string rip_stage;
+    int rip_track = 0;
+    std::string rip_track_title;
+    double track_pct = 0.0;
+    double disc_pct = 0.0;
+    int completed_tracks = 0;
+    int total_tracks = 0;
+    double speed_x = 0.0;
+    double bitrate_mbps = 0.0;
+    int eta_seconds = -1;
+    uint64_t bytes_written = 0;
+    uint64_t est_total_bytes = 0;
+    double nfs_free_gb = 0.0;
+    std::string dest_dir;
+    std::string server_label;
+    std::string format_label;
+    std::string integrity_label;
+    int accuraterip_ok = 0;
+    int accuraterip_checked = 0;
+    std::string accuraterip_label;
+    std::vector<std::string> track_states;
+    std::string rip_error;
 };
 
 struct PlayerData {
@@ -282,6 +299,7 @@ struct PlayerData {
     bool mute_r = false;
     bool bit_perfect = true;
     std::vector<TrackInfo> tracks;
+    RipData rip;
 };
 
 static std::mutex g_state_mutex;
@@ -300,10 +318,25 @@ struct ActionCmd {
 static std::mutex g_queue_mutex;
 static std::condition_variable g_queue_cv;
 static std::deque<ActionCmd> g_action_queue;
+static std::atomic<uint64_t> g_action_seq{0};
 
 static void queue_action(const std::string& endpoint, const std::string& payload = "") {
+    g_action_seq.fetch_add(1, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lock(g_queue_mutex);
+        if (endpoint == "/api/eject") {
+            for (const auto& cmd : g_action_queue) {
+                if (cmd.endpoint == "/api/eject") return;
+            }
+        } else if (endpoint == "/api/seek" || endpoint == "/api/volume") {
+            for (auto& cmd : g_action_queue) {
+                if (cmd.endpoint == endpoint) {
+                    cmd.payload = payload;
+                    g_queue_cv.notify_one();
+                    return;
+                }
+            }
+        }
         g_action_queue.push_back({endpoint, payload});
     }
     g_queue_cv.notify_one();
@@ -322,6 +355,8 @@ static std::string http_get(const std::string& url) {
     if (!curl) return "";
     std::string response;
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 500L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 1500L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
@@ -338,6 +373,8 @@ static bool http_post(const std::string& url, const std::string& json_body) {
     struct curl_slist* headers = nullptr;
     headers = curl_slist_append(headers, "Content-Type: application/json");
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 500L);
     curl_easy_setopt(curl, CURLOPT_POST, 1L);
     if (!json_body.empty()) {
         curl_easy_setopt(curl, CURLOPT_POSTFIELDS, json_body.c_str());
@@ -436,6 +473,72 @@ static bool json_extract_bool(const std::string& json, const std::string& key, b
     return def;
 }
 
+static std::string json_extract_object(const std::string& json, const std::string& key) {
+    std::string needle = "\"" + key + "\"";
+    size_t pos = json.find(needle);
+    if (pos == std::string::npos) return "";
+    pos = json.find(':', pos + needle.size());
+    if (pos == std::string::npos) return "";
+    pos++;
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) pos++;
+    if (pos >= json.size() || json[pos] != '{') return "";
+    int depth = 0;
+    bool in_str = false;
+    bool escaped = false;
+    for (size_t i = pos; i < json.size(); i++) {
+        char c = json[i];
+        if (in_str) {
+            if (escaped) escaped = false;
+            else if (c == '\\') escaped = true;
+            else if (c == '"') in_str = false;
+            continue;
+        }
+        if (c == '"') in_str = true;
+        else if (c == '{') depth++;
+        else if (c == '}') {
+            depth--;
+            if (depth == 0) return json.substr(pos, i - pos + 1);
+        }
+    }
+    return "";
+}
+
+static std::vector<std::string> json_extract_string_array(const std::string& json, const std::string& key) {
+    std::vector<std::string> out;
+    std::string needle = "\"" + key + "\"";
+    size_t pos = json.find(needle);
+    if (pos == std::string::npos) return out;
+    pos = json.find('[', pos + needle.size());
+    if (pos == std::string::npos) return out;
+    size_t i = pos + 1;
+    while (i < json.size()) {
+        while (i < json.size() && (json[i] == ' ' || json[i] == '\t' || json[i] == '\r' || json[i] == '\n' || json[i] == ',')) i++;
+        if (i >= json.size() || json[i] == ']') break;
+        if (json[i] != '"') {
+            i++;
+            continue;
+        }
+        i++;
+        std::string item;
+        bool escaped = false;
+        while (i < json.size()) {
+            char c = json[i++];
+            if (escaped) {
+                item.push_back(c);
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                break;
+            } else {
+                item.push_back(c);
+            }
+        }
+        out.push_back(std::move(item));
+    }
+    return out;
+}
+
 static std::vector<TrackInfo> json_extract_tracks(const std::string& json) {
     std::vector<TrackInfo> list;
     size_t pos = json.find("\"tracks\"");
@@ -496,11 +599,153 @@ static std::vector<TrackInfo> json_extract_tracks(const std::string& json) {
     return list;
 }
 
+// --- DEDICATED NON-BLOCKING COVER ART DOWNLOAD THREAD ---
+static void cover_worker_func() {
+    const std::string base_url = "http://127.0.0.1:8000";
+    std::string settled_url;
+    bool settled_bt = false;
+    std::string failed_url;
+    bool failed_bt = false;
+    int fail_count = 0;
+    auto next_retry = std::chrono::steady_clock::now();
+
+    while (g_running) {
+        std::string target_url;
+        bool target_bt = false;
+        {
+            std::unique_lock<std::mutex> lk(g_cover_req_mutex);
+            auto has_work = [&] {
+                if (!g_running) return true;
+                if (g_cover_req_url != settled_url || g_cover_req_bt != settled_bt) {
+                    if (g_cover_req_url != failed_url || g_cover_req_bt != failed_bt) return true;
+                    if (std::chrono::steady_clock::now() >= next_retry) return true;
+                }
+                return false;
+            };
+            if (!has_work()) {
+                if (!failed_url.empty() && g_cover_req_url == failed_url && g_cover_req_bt == failed_bt) {
+                    g_cover_req_cv.wait_until(lk, next_retry, has_work);
+                } else {
+                    g_cover_req_cv.wait(lk, has_work);
+                }
+            }
+            if (!g_running) break;
+            target_url = g_cover_req_url;
+            target_bt = g_cover_req_bt;
+        }
+
+        if (target_url == settled_url && target_bt == settled_bt) continue;
+
+        if (target_url.empty()) {
+            {
+                std::lock_guard<std::mutex> lk(g_cover_mutex);
+                g_cover_bytes.clear();
+                g_cover_bytes_bt = target_bt;
+                g_cover_bytes_url.clear();
+                g_cover_gen++;
+            }
+            settled_url.clear();
+            settled_bt = target_bt;
+            failed_url.clear();
+            failed_bt = false;
+            fail_count = 0;
+            continue;
+        }
+
+        if (target_url != failed_url || target_bt != failed_bt) {
+            fail_count = 0;
+            {
+                std::lock_guard<std::mutex> lk(g_cover_mutex);
+                g_cover_bytes.clear();
+                g_cover_bytes_bt = target_bt;
+                g_cover_bytes_url.clear();
+                g_cover_gen++;
+            }
+        }
+
+        std::string img;
+        long http_code = 0;
+        CURLcode rc = CURLE_FAILED_INIT;
+        CURL* c = curl_easy_init();
+        if (c) {
+            std::string full_url = (target_url[0] == '/') ? (base_url + target_url) : target_url;
+            curl_easy_setopt(c, CURLOPT_URL, full_url.c_str());
+            curl_easy_setopt(c, CURLOPT_USERAGENT, "RpiCdPlayer/1.0");
+            curl_easy_setopt(c, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
+            curl_easy_setopt(c, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
+            // Force classic ECDHE curves to prevent OpenSSL 3.5 PQ ClientHello hang on CAA
+            curl_easy_setopt(c, CURLOPT_SSL_EC_CURVES, "X25519:P-256:P-384");
+            curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS, 6000L);
+            curl_easy_setopt(c, CURLOPT_TIMEOUT_MS, 15000L);
+            curl_easy_setopt(c, CURLOPT_MAX_RECV_SPEED_LARGE, (curl_off_t)(target_bt ? 32768L : 262144L));
+            curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+            curl_easy_setopt(c, CURLOPT_MAXREDIRS, 5L);
+            curl_easy_setopt(c, CURLOPT_FAILONERROR, 1L);
+            curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+            curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, curl_write_cb);
+            curl_easy_setopt(c, CURLOPT_WRITEDATA, &img);
+            rc = curl_easy_perform(c);
+            curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &http_code);
+            curl_easy_cleanup(c);
+        }
+
+        // Discard stale result if requested URL or mode changed while downloading
+        {
+            std::lock_guard<std::mutex> lk(g_cover_req_mutex);
+            if (g_cover_req_url != target_url || g_cover_req_bt != target_bt) continue;
+        }
+
+        if (rc == CURLE_OK && !img.empty()) {
+            {
+                std::lock_guard<std::mutex> lk(g_cover_mutex);
+                g_cover_bytes = std::move(img);
+                g_cover_bytes_bt = target_bt;
+                g_cover_bytes_url = target_url;
+                g_cover_gen++;
+            }
+            settled_url = target_url;
+            settled_bt = target_bt;
+            failed_url.clear();
+            failed_bt = false;
+            fail_count = 0;
+        } else if (http_code == 404 || http_code == 410) {
+            std::cerr << "[Cover] Download failed rc=" << (int)rc
+                      << " (" << curl_easy_strerror(rc) << ")"
+                      << " http=" << http_code
+                      << " url=" << target_url << std::endl;
+            // Permanent miss (release has no cover art): stop retrying until URL changes
+            {
+                std::lock_guard<std::mutex> lk(g_cover_mutex);
+                g_cover_bytes.clear();
+                g_cover_bytes_bt = target_bt;
+                g_cover_bytes_url.clear();
+                g_cover_gen++;
+            }
+            settled_url = target_url;
+            settled_bt = target_bt;
+            failed_url.clear();
+            failed_bt = false;
+            fail_count = 0;
+        } else {
+            std::cerr << "[Cover] Download failed rc=" << (int)rc
+                      << " (" << curl_easy_strerror(rc) << ")"
+                      << " http=" << http_code
+                      << " url=" << target_url << std::endl;
+            static const int BACKOFF_SECS[3] = {15, 45, 120};
+            int delay_s = BACKOFF_SECS[std::min(fail_count, 2)];
+            fail_count++;
+            failed_url = target_url;
+            failed_bt = target_bt;
+            next_retry = std::chrono::steady_clock::now() + std::chrono::seconds(delay_s);
+        }
+    }
+}
+
 // --- BACKGROUND NETWORK THREAD ---
 static void network_worker_func() {
-    const std::string base_url = "http://localhost:8000";
-    std::string last_cover_url;
-    Uint32 last_cover_fail_tick = 0;
+    const std::string base_url = "http://127.0.0.1:8000";
+    std::string last_published_cover;
+    bool last_published_bt = false;
 
     while (g_running) {
         // Drain all queued actions immediately
@@ -520,6 +765,7 @@ static void network_worker_func() {
             std::this_thread::sleep_for(std::chrono::milliseconds(15));
         }
 
+        uint64_t seq_before = g_action_seq.load(std::memory_order_acquire);
         std::string json = http_get(base_url + "/api/status");
         Uint32 poll_tick = SDL_GetTicks();
         if (!json.empty()) {
@@ -557,43 +803,54 @@ static void network_worker_func() {
             );
             data.tracks = json_extract_tracks(json);
 
-            std::string url = json_extract_string(json, "cover_url");
-            if (url.empty()) {
-                if (!last_cover_url.empty()) {
-                    last_cover_url.clear();
-                    std::lock_guard<std::mutex> lk(g_cover_mutex);
-                    g_cover_bytes.clear();
-                    g_cover_gen++;
+            std::string rip_obj = json_extract_object(json, "rip");
+            if (!rip_obj.empty()) {
+                data.rip.active = json_extract_bool(rip_obj, "active", false);
+                data.rip.rip_status = json_extract_string(rip_obj, "rip_status");
+                if (data.rip.rip_status.empty()) data.rip.rip_status = "idle";
+                data.rip.rip_stage = json_extract_string(rip_obj, "rip_stage");
+                data.rip.rip_track = (int)json_extract_number(rip_obj, "rip_track", 0);
+                data.rip.rip_track_title = json_extract_string(rip_obj, "rip_track_title");
+                data.rip.track_pct = std::clamp(json_extract_number(rip_obj, "track_pct", 0.0), 0.0, 100.0);
+                data.rip.disc_pct = std::clamp(json_extract_number(rip_obj, "disc_pct", 0.0), 0.0, 100.0);
+                data.rip.completed_tracks = (int)json_extract_number(rip_obj, "completed_tracks", 0);
+                data.rip.total_tracks = (int)json_extract_number(rip_obj, "total_tracks", 0);
+                data.rip.speed_x = json_extract_number(rip_obj, "speed_x", 0.0);
+                data.rip.bitrate_mbps = json_extract_number(rip_obj, "bitrate_mbps", 0.0);
+                data.rip.eta_seconds = (int)json_extract_number(rip_obj, "eta_seconds", -1);
+                double bw = json_extract_number(rip_obj, "bytes_written", 0.0);
+                double et = json_extract_number(rip_obj, "est_total_bytes", 0.0);
+                data.rip.bytes_written = (bw > 0.0) ? (uint64_t)bw : 0;
+                data.rip.est_total_bytes = (et > 0.0) ? (uint64_t)et : 0;
+                data.rip.nfs_free_gb = json_extract_number(rip_obj, "nfs_free_gb", 0.0);
+                data.rip.dest_dir = json_extract_string(rip_obj, "dest_dir");
+                data.rip.server_label = json_extract_string(rip_obj, "server_label");
+                data.rip.format_label = json_extract_string(rip_obj, "format_label");
+                data.rip.integrity_label = json_extract_string(rip_obj, "integrity_label");
+                data.rip.accuraterip_ok = (int)json_extract_number(rip_obj, "accuraterip_ok", 0);
+                data.rip.accuraterip_checked = (int)json_extract_number(rip_obj, "accuraterip_checked", 0);
+                data.rip.accuraterip_label = json_extract_string(rip_obj, "accuraterip_label");
+                data.rip.track_states = json_extract_string_array(rip_obj, "track_states");
+                data.rip.rip_error = json_extract_string(rip_obj, "rip_error");
+            }
+
+            std::string raw_cover = json_extract_string(json, "cover_url");
+            std::string desired_cover;
+            if (!raw_cover.empty() &&
+                (raw_cover.rfind("http://", 0) == 0 ||
+                 raw_cover.rfind("https://", 0) == 0 ||
+                 raw_cover[0] == '/')) {
+                desired_cover = raw_cover;
+            }
+            if (desired_cover != last_published_cover || data.bluetooth_active != last_published_bt) {
+                last_published_cover = desired_cover;
+                last_published_bt = data.bluetooth_active;
+                {
+                    std::lock_guard<std::mutex> lk(g_cover_req_mutex);
+                    g_cover_req_url = desired_cover;
+                    g_cover_req_bt = data.bluetooth_active;
                 }
-            } else if (!data.bluetooth_active && url != last_cover_url) {
-                bool cooldown_ok = (last_cover_fail_tick == 0) || (poll_tick - last_cover_fail_tick >= 5000);
-                if (cooldown_ok) {
-                    std::string img;
-                    bool ok = false;
-                    CURL* c = curl_easy_init();
-                    if (c) {
-                        std::string full_url = (url[0] == '/') ? (base_url + url) : url;
-                        curl_easy_setopt(c, CURLOPT_URL, full_url.c_str());
-                        curl_easy_setopt(c, CURLOPT_USERAGENT, "RpiCdPlayer/1.0");
-                        curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
-                        curl_easy_setopt(c, CURLOPT_TIMEOUT_MS, 6000L);
-                        curl_easy_setopt(c, CURLOPT_FAILONERROR, 1L);
-                        curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
-                        curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, curl_write_cb);
-                        curl_easy_setopt(c, CURLOPT_WRITEDATA, &img);
-                        ok = (curl_easy_perform(c) == CURLE_OK) && !img.empty();
-                        curl_easy_cleanup(c);
-                    }
-                    if (ok) {
-                        last_cover_url = url;
-                        last_cover_fail_tick = 0;
-                        std::lock_guard<std::mutex> lk(g_cover_mutex);
-                        g_cover_bytes = std::move(img);
-                        g_cover_gen++;
-                    } else {
-                        last_cover_fail_tick = poll_tick;
-                    }
-                }
+                g_cover_req_cv.notify_one();
             }
 
             if (data.bluetooth_active) {
@@ -628,7 +885,7 @@ static void network_worker_func() {
                 }
             }
 
-            {
+            if (g_action_seq.load(std::memory_order_acquire) == seq_before) {
                 std::lock_guard<std::mutex> lock(g_state_mutex);
                 if (g_dragging_vol_l) {
                     data.vol_l = g_player.vol_l;
@@ -642,9 +899,11 @@ static void network_worker_func() {
                 g_last_status_tick = poll_tick;
             }
         } else {
-            std::lock_guard<std::mutex> lock(g_state_mutex);
-            g_player.state = "offline";
-            g_last_status_tick = poll_tick;
+            if (g_action_seq.load(std::memory_order_acquire) == seq_before) {
+                std::lock_guard<std::mutex> lock(g_state_mutex);
+                g_player.state = "offline";
+                g_last_status_tick = poll_tick;
+            }
         }
 
         // Wake immediately if user taps a button, otherwise poll every 250 ms
@@ -666,12 +925,20 @@ static void fill(SDL_Renderer* r, int x, int y, int w, int h, SDL_Color c) {
     SDL_RenderFillRect(r, &q);
 }
 
-// Ultra-lightweight vertical gradient via 1x16 streaming texture (1 GPU blit)
+// Ultra-lightweight vertical gradient via 1x16 streaming texture (1 GPU blit, cached)
 static SDL_Texture* g_grad_tex = nullptr;
+static SDL_Color g_grad_top{0, 0, 0, 0};
+static SDL_Color g_grad_bot{0, 0, 0, 0};
+static bool g_grad_valid = false;
+
+static inline bool colors_equal_exact(SDL_Color a, SDL_Color b) {
+    return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a;
+}
 
 static void draw_vertical_gradient(SDL_Renderer* r, int x, int y, int w, int h, SDL_Color top, SDL_Color bot) {
     if (!g_grad_tex) {
         g_grad_tex = SDL_CreateTexture(r, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STREAMING, 1, 16);
+        g_grad_valid = false;
         if (g_grad_tex) {
             SDL_SetTextureBlendMode(g_grad_tex, SDL_BLENDMODE_NONE);
         }
@@ -680,15 +947,20 @@ static void draw_vertical_gradient(SDL_Renderer* r, int x, int y, int w, int h, 
         fill(r, x, y, w, h, top);
         return;
     }
-    Uint8 pixels[16 * 4];
-    for (int i = 0; i < 16; i++) {
-        SDL_Color c = lerp_color(top, bot, i / 15.0f);
-        pixels[i * 4 + 0] = c.r;
-        pixels[i * 4 + 1] = c.g;
-        pixels[i * 4 + 2] = c.b;
-        pixels[i * 4 + 3] = 255;
+    if (!g_grad_valid || !colors_equal_exact(top, g_grad_top) || !colors_equal_exact(bot, g_grad_bot)) {
+        Uint8 pixels[16 * 4];
+        for (int i = 0; i < 16; i++) {
+            SDL_Color c = lerp_color(top, bot, i / 15.0f);
+            pixels[i * 4 + 0] = c.r;
+            pixels[i * 4 + 1] = c.g;
+            pixels[i * 4 + 2] = c.b;
+            pixels[i * 4 + 3] = 255;
+        }
+        SDL_UpdateTexture(g_grad_tex, nullptr, pixels, 4);
+        g_grad_top = top;
+        g_grad_bot = bot;
+        g_grad_valid = true;
     }
-    SDL_UpdateTexture(g_grad_tex, nullptr, pixels, 4);
     SDL_Rect dst{x, y, w, h};
     SDL_RenderCopy(r, g_grad_tex, nullptr, &dst);
 }
@@ -698,93 +970,6 @@ static void draw_circle_filled(SDL_Renderer* ren, int cx, int cy, int radius, SD
     for (int dy = -radius; dy <= radius; dy++) {
         int dx = (int)std::sqrt((double)(radius * radius - dy * dy));
         SDL_RenderDrawLine(ren, cx - dx, cy + dy, cx + dx, cy + dy);
-    }
-}
-
-static void draw_circle_outline(SDL_Renderer* ren, int cx, int cy, int radius, SDL_Color col) {
-    set_color(ren, col);
-    int x = radius;
-    int y = 0;
-    int err = 0;
-    while (x >= y) {
-        SDL_RenderDrawPoint(ren, cx + x, cy + y);
-        SDL_RenderDrawPoint(ren, cx + y, cy + x);
-        SDL_RenderDrawPoint(ren, cx - y, cy + x);
-        SDL_RenderDrawPoint(ren, cx - x, cy + y);
-        SDL_RenderDrawPoint(ren, cx - x, cy - y);
-        SDL_RenderDrawPoint(ren, cx - y, cy - x);
-        SDL_RenderDrawPoint(ren, cx + y, cy - x);
-        SDL_RenderDrawPoint(ren, cx + x, cy - y);
-        if (err <= 0) {
-            y += 1;
-            err += 2 * y + 1;
-        }
-        if (err > 0) {
-            x -= 1;
-            err -= 2 * x + 1;
-        }
-    }
-}
-
-static void draw_corner_arc(SDL_Renderer* ren, int cx, int cy, int radius, int quadrant, SDL_Color col) {
-    set_color(ren, col);
-    int x = radius;
-    int y = 0;
-    int err = 0;
-    while (x >= y) {
-        if (quadrant == 1) {
-            SDL_RenderDrawPoint(ren, cx + x, cy - y);
-            SDL_RenderDrawPoint(ren, cx + y, cy - x);
-        } else if (quadrant == 2) {
-            SDL_RenderDrawPoint(ren, cx - x, cy - y);
-            SDL_RenderDrawPoint(ren, cx - y, cy - x);
-        } else if (quadrant == 3) {
-            SDL_RenderDrawPoint(ren, cx - x, cy + y);
-            SDL_RenderDrawPoint(ren, cx - y, cy + x);
-        } else if (quadrant == 4) {
-            SDL_RenderDrawPoint(ren, cx + x, cy + y);
-            SDL_RenderDrawPoint(ren, cx + y, cy + x);
-        }
-        if (err <= 0) {
-            y += 1;
-            err += 2 * y + 1;
-        }
-        if (err > 0) {
-            x -= 1;
-            err -= 2 * x + 1;
-        }
-    }
-}
-
-static void draw_rounded_rect(SDL_Renderer* ren, const SDL_Rect& r, int rad, SDL_Color col, bool do_fill) {
-    set_color(ren, col);
-    if (rad <= 0) {
-        if (do_fill) SDL_RenderFillRect(ren, &r);
-        else SDL_RenderDrawRect(ren, &r);
-        return;
-    }
-    if (do_fill) {
-        SDL_Rect mid = {r.x + rad, r.y, r.w - 2 * rad, r.h};
-        SDL_RenderFillRect(ren, &mid);
-        SDL_Rect left = {r.x, r.y + rad, rad, r.h - 2 * rad};
-        SDL_RenderFillRect(ren, &left);
-        SDL_Rect right = {r.x + r.w - rad, r.y + rad, rad, r.h - 2 * rad};
-        SDL_RenderFillRect(ren, &right);
-
-        draw_circle_filled(ren, r.x + rad, r.y + rad, rad, col);
-        draw_circle_filled(ren, r.x + r.w - rad - 1, r.y + rad, rad, col);
-        draw_circle_filled(ren, r.x + rad, r.y + r.h - rad - 1, rad, col);
-        draw_circle_filled(ren, r.x + r.w - rad - 1, r.y + r.h - rad - 1, rad, col);
-    } else {
-        SDL_RenderDrawLine(ren, r.x + rad, r.y, r.x + r.w - rad, r.y);
-        SDL_RenderDrawLine(ren, r.x + rad, r.y + r.h - 1, r.x + r.w - rad, r.y + r.h - 1);
-        SDL_RenderDrawLine(ren, r.x, r.y + rad, r.x, r.y + r.h - rad);
-        SDL_RenderDrawLine(ren, r.x + r.w - 1, r.y + rad, r.x + r.w - 1, r.y + r.h - rad);
-
-        draw_corner_arc(ren, r.x + rad, r.y + rad, rad, 2, col);
-        draw_corner_arc(ren, r.x + r.w - rad - 1, r.y + rad, rad, 1, col);
-        draw_corner_arc(ren, r.x + rad, r.y + r.h - rad - 1, rad, 3, col);
-        draw_corner_arc(ren, r.x + r.w - rad - 1, r.y + r.h - rad - 1, rad, 4, col);
     }
 }
 
@@ -852,64 +1037,6 @@ static void draw_icon_next(SDL_Renderer* ren, int cx, int cy, int size, SDL_Colo
         int half_h = (int)((float)(hw - x) / hw * hw);
         SDL_RenderDrawLine(ren, cx - 4 + x, cy - half_h, cx - 4 + x, cy + half_h);
     }
-}
-
-static void draw_icon_dac(SDL_Renderer* ren, int cx, int cy, int size, SDL_Color col) {
-    set_color(ren, col);
-    int hw = size / 2;
-    SDL_Rect chip = {cx - hw + 4, cy - hw + 4, size - 8, size - 8};
-    SDL_RenderDrawRect(ren, &chip);
-    SDL_Rect core = {cx - 3, cy - 3, 6, 6};
-    SDL_RenderFillRect(ren, &core);
-    for (int i = -1; i <= 1; i++) {
-        int py = cy + i * 5;
-        SDL_RenderDrawLine(ren, cx - hw, py, cx - hw + 3, py);
-        SDL_RenderDrawLine(ren, cx + hw - 3, py, cx + hw, py);
-    }
-    for (int i = -1; i <= 1; i++) {
-        int px = cx + i * 5;
-        SDL_RenderDrawLine(ren, px, cy - hw, px, cy - hw + 3);
-        SDL_RenderDrawLine(ren, px, cy + hw - 3, px, cy + hw);
-    }
-}
-
-static void draw_icon_speaker(SDL_Renderer* ren, int cx, int cy, int size, SDL_Color col) {
-    set_color(ren, col);
-    int s = size / 2;
-    SDL_Rect box = {cx - s, cy - s / 2, s / 2 + 1, s};
-    SDL_RenderFillRect(ren, &box);
-    for (int x = 0; x <= s / 2; x++) {
-        int half_h = (s / 2) + x;
-        SDL_RenderDrawLine(ren, cx - s / 2 + x, cy - half_h, cx - s / 2 + x, cy + half_h);
-    }
-    draw_circle_outline(ren, cx + s / 4, cy, s / 2, col);
-    draw_circle_outline(ren, cx + s / 4, cy, s - 1, col);
-}
-
-static void draw_icon_speaker_mute(SDL_Renderer* ren, int cx, int cy, int size, SDL_Color col) {
-    set_color(ren, col);
-    int s = size / 2;
-    SDL_Rect box = {cx - s, cy - s / 2, s / 2 + 1, s};
-    SDL_RenderFillRect(ren, &box);
-    for (int x = 0; x <= s / 2; x++) {
-        int half_h = (s / 2) + x;
-        SDL_RenderDrawLine(ren, cx - s / 2 + x, cy - half_h, cx - s / 2 + x, cy + half_h);
-    }
-    int x1 = cx + 4, y1 = cy - 4;
-    int x2 = cx + 11, y2 = cy + 4;
-    SDL_RenderDrawLine(ren, x1, y1, x2, y2);
-    SDL_RenderDrawLine(ren, x1 + 1, y1, x2 + 1, y2);
-    SDL_RenderDrawLine(ren, x1, y2, x2, y1);
-    SDL_RenderDrawLine(ren, x1 + 1, y2, x2 + 1, y1);
-}
-
-static void draw_icon_reset(SDL_Renderer* ren, int cx, int cy, int size, SDL_Color col) {
-    set_color(ren, col);
-    int r = size / 2 - 2;
-    draw_circle_outline(ren, cx, cy, r, col);
-    draw_circle_outline(ren, cx, cy, r - 1, col);
-    SDL_RenderDrawLine(ren, cx, cy - r - 3, cx + 4, cy - r);
-    SDL_RenderDrawLine(ren, cx, cy - r + 3, cx + 4, cy - r);
 }
 
 // --- UTF-8, KANGXI CJK NORMALIZATION & FONT PAIR FALLBACK ---
@@ -1172,11 +1299,6 @@ static int text(SDL_Renderer* r, FontPair f, const std::string& s, SDL_Color c, 
     return ct.sz.x;
 }
 
-static void render_text(SDL_Renderer* ren, FontPair font, const std::string& s, SDL_Color col,
-                        int x, int y, bool center_x, bool right_align = false) {
-    text(ren, font, s, col, x, y, 0, right_align, center_x);
-}
-
 static std::string format_time(double seconds) {
     int s = std::max(0, (int)std::floor(seconds));
     int m = s / 60;
@@ -1191,9 +1313,15 @@ static std::string format_time(double seconds) {
 enum PanelScreen {
     SCREEN_PLAYER = 0,
     SCREEN_DAC = 1,
-    SCREEN_VOLUME = 2
+    SCREEN_VOLUME = 2,
+    SCREEN_RIP = 3
 };
 static PanelScreen g_current_screen = SCREEN_PLAYER;
+
+static bool can_open_rip(const PlayerData& p) {
+    return !p.bluetooth_active && !p.pc_audio_active &&
+           (p.rip.active || p.rip.rip_status == "done" || p.rip.rip_status == "error");
+}
 
 // --- DYNAMIC ALSA DAC DETECTION (KERNEL LEVEL) ---
 struct RealDacInfo {
@@ -1341,20 +1469,25 @@ static RealDacInfo detect_connected_dac(const PlayerData& p) {
 
 // ===== INTERFAZ "CONTRAPORTADA" (800x480) =====
 enum View { V_CD, V_CD_LYRICS, V_NODISC, V_LOADING, V_BT, V_BT_LYRICS, V_PC };
-enum Act { A_NONE, A_BT, A_PC, A_PREV, A_PLAY, A_NEXT, A_EJECT, A_TRACK, A_SEEK, A_LYRICS, A_BACK };
+enum Act {
+    A_NONE, A_BT, A_PC, A_PREV, A_PLAY, A_NEXT, A_EJECT, A_TRACK, A_SEEK,
+    A_LYRICS, A_BACK, A_GO_PLAYER, A_GO_DAC, A_GO_VOL, A_MUTE_L, A_MUTE_R,
+    A_RESET, A_MUTE_BOTH, A_GO_RIP, A_RIP_CANCEL, A_RIP_DISMISS
+};
 struct Hit { SDL_Rect r; Act a; int arg; };
 static std::vector<Hit> g_hits;
 static bool g_show_lyrics = false;
 static Act g_pressed_act = A_NONE;
 static Uint32 g_pressed_until = 0;
 static Uint32 g_eject_feedback_until = 0;
+static Uint32 g_rip_cancel_confirm_until = 0;
 
 static const SDL_Color UI_PAPER = {0xEE, 0xF0, 0xEB, 255};
 static const SDL_Color UI_INK   = {0x16, 0x18, 0x1D, 255};
 static const SDL_Color UI_LINE  = {0xC8, 0xCC, 0xC4, 255};
 static const SDL_Color UI_WHITE = {255, 255, 255, 255};
 
-struct UiFonts { FontPair big, title, head, body; };
+struct UiFonts { FontPair big, title, head, body, small; };
 
 static SDL_Texture* create_loading_disc_tex(SDL_Renderer* r) {
     SDL_Texture* tex = SDL_CreateTexture(r, SDL_PIXELFORMAT_RGBA8888, SDL_TEXTUREACCESS_TARGET, 480, 480);
@@ -1738,12 +1871,12 @@ static WrappedLyricEntry& ensure_wrapped(size_t idx, const UiFonts& f, bool need
     WrappedLyricEntry& entry = g_wrapped_lyrics[idx];
     const std::string& full = g_lyrics_cache.lines[idx].full_text;
     if (need_active && !entry.act_ready) {
-        wrap_utf8_lines(f.title, full, 424, entry.act_lines, &entry.act_h);
+        wrap_utf8_lines(f.title, full, 412, entry.act_lines, &entry.act_h);
         if (entry.act_lines.empty()) entry.act_lines.push_back({full, 0, full.size(), 0});
         entry.act_ready = true;
     }
     if (need_dim && !entry.dim_ready) {
-        wrap_utf8_lines(f.head, full, 424, entry.dim_lines, &entry.dim_h);
+        wrap_utf8_lines(f.head, full, 412, entry.dim_lines, &entry.dim_h);
         if (entry.dim_lines.empty()) entry.dim_lines.push_back({full, 0, full.size(), 0});
         entry.dim_ready = true;
     }
@@ -1781,12 +1914,13 @@ static void ensure_active_metrics(int idx, const UiFonts& f, const LyricLine& ln
 }
 
 static void draw_karaoke_line(SDL_Renderer* r, FontPair f, const std::string& line_str,
-                              int x, int y, int fill_px, int line_h,
+                              int x, int y, int fill_px, int line_h, int act_step,
                               SDL_Color dim_col, SDL_Color act_col, Uint8 alpha) {
     if (line_str.empty()) return;
     text(r, f, line_str, dim_col, x, y, 0, false, false, alpha);
     if (fill_px > 0) {
-        SDL_Rect clip{x, y - 2, fill_px, line_h + 6};
+        int clip_h = std::max(1, std::min(line_h + 2, act_step - 2));
+        SDL_Rect clip{x, y - 1, fill_px, clip_h};
         SDL_Rect panel{320, 12, 480, 456};
         SDL_Rect final_clip;
         if (SDL_IntersectRect(&clip, &panel, &final_clip)) {
@@ -1803,11 +1937,11 @@ static void lyrics_panel(SDL_Renderer* r, const UiFonts& f, double t, Uint32 now
     g_hits.push_back({{320, 0, 480, 480}, A_LYRICS, 0});
 
     if (g_lyrics_cache.loading) {
-        text(r, f.title, "Buscando letra…", g_theme_cur.lyrics_active, 348, 220, 424);
+        text(r, f.title, "Buscando letra…", g_theme_cur.lyrics_active, 348, 220, 412);
         return;
     }
     if (g_lyrics_cache.lines.empty()) {
-        text(r, f.title, "Sin letra disponible", g_theme_cur.lyrics_active, 348, 220, 424);
+        text(r, f.title, "Sin letra disponible", g_theme_cur.lyrics_active, 348, 220, 412);
         return;
     }
 
@@ -1817,8 +1951,10 @@ static void lyrics_panel(SDL_Renderer* r, const UiFonts& f, double t, Uint32 now
         if (g_lyrics_cache.lines[i].start_t <= t) cur = i;
     }
 
-    const int act_step = std::max(32, (f.title.main ? TTF_FontHeight(f.title.main) : 28) + 4);
-    const int dim_step = std::max(24, (f.head.main ? TTF_FontHeight(f.head.main) : 20) + 4);
+    const int act_step = std::max(f.title.main ? TTF_FontHeight(f.title.main) : 28,
+                                  f.title.cjk ? TTF_FontHeight(f.title.cjk) : 0) + 6;
+    const int dim_step = std::max(f.head.main ? TTF_FontHeight(f.head.main) : 20,
+                                  f.head.cjk ? TTF_FontHeight(f.head.cjk) : 0) + 5;
     const int verse_gap = 20;
     const int center_y = 224;
 
@@ -1840,6 +1976,7 @@ static void lyrics_panel(SDL_Renderer* r, const UiFonts& f, double t, Uint32 now
     g_lyric_last_cur = cur;
     g_lyric_scroll_px *= std::exp(-dt * 11.0f);
     if (std::fabs(g_lyric_scroll_px) < 0.5f) g_lyric_scroll_px = 0.0f;
+    bool settled = (std::fabs(g_lyric_scroll_px) < 1.0f);
 
     SDL_Rect panel_clip{320, 12, 480, 456};
     SDL_RenderSetClipRect(r, &panel_clip);
@@ -1882,14 +2019,14 @@ static void lyrics_panel(SDL_Renderer* r, const UiFonts& f, double t, Uint32 now
     // Active verse: left accent bar + all wrapped lines with karaoke sweep (max_w = 0 -> never truncated!)
     float cur_dist = std::fabs((float)((y_cur + h_cur / 2) - center_y));
     Uint8 cur_alpha = (Uint8)std::clamp((int)(255.0f - std::max(0.0f, cur_dist - 80.0f) * 1.0f), 90, 255);
-    fill(r, 334, y_cur + 2, 4, std::max(24, h_cur - 4), g_theme_cur.accent);
+    fill(r, 334, y_cur + 2, 4, std::max(24, h_cur - 6), g_theme_cur.accent);
     for (int k = 0; k < n_act; k++) {
         draw_karaoke_line(r, f.title, g_active_metrics.lines[k].text, 348, y_cur + k * act_step,
-                          fills[k], g_active_metrics.line_h,
+                          fills[k], g_active_metrics.line_h, act_step,
                           g_theme_cur.lyrics_dim, g_theme_cur.lyrics_active, cur_alpha);
     }
 
-    // Previous verses walking upward with exact wrapped height (zero overlap, zero cut-offs!)
+    // Previous verses walking upward with exact wrapped height and smooth edge fade
     int y_top = y_cur - verse_gap;
     for (int i = cur - 1; i >= 0 && y_top > 12; i--) {
         WrappedLyricEntry& entry = ensure_wrapped((size_t)i, f, false, true);
@@ -1897,25 +2034,37 @@ static void lyrics_panel(SDL_Renderer* r, const UiFonts& f, double t, Uint32 now
         int y_i = y_top - h_i;
         if (y_i + h_i < 12) break;
         float dist = std::fabs((float)((y_i + h_i / 2) - center_y));
-        Uint8 alpha = (Uint8)std::clamp((int)(235.0f - std::max(0.0f, dist - 70.0f) * 1.15f), 55, 235);
+        float base_alpha = std::clamp(235.0f - std::max(0.0f, dist - 70.0f) * 1.15f, 55.0f, 235.0f);
         for (size_t k = 0; k < entry.dim_lines.size(); k++) {
+            int ly = y_i + (int)k * dim_step;
+            if (settled && (ly < 14 || ly + dim_step > 466)) continue;
+            float edge_dist = std::min((float)(ly - 12), (float)(468 - (ly + dim_step)));
+            float edge_fade = std::clamp(edge_dist / 56.0f, 0.0f, 1.0f);
+            Uint8 line_alpha = (Uint8)std::clamp((int)std::lround(base_alpha * edge_fade), 0, 255);
+            if (line_alpha < 12) continue;
             text(r, f.head, entry.dim_lines[k].text, g_theme_cur.lyrics_dim,
-                 348, y_i + (int)k * dim_step, 0, false, false, alpha);
+                 348, ly, 0, false, false, line_alpha);
         }
         y_top = y_i - verse_gap;
     }
 
-    // Next verses walking downward with exact wrapped height (zero overlap, zero cut-offs!)
+    // Next verses walking downward with exact wrapped height and smooth edge fade
     int y_bot = y_cur + h_cur + verse_gap;
     for (int i = cur + 1; i < n_lines && y_bot < 468; i++) {
         WrappedLyricEntry& entry = ensure_wrapped((size_t)i, f, false, true);
         int h_i = (int)entry.dim_lines.size() * dim_step;
         if (y_bot >= 468) break;
         float dist = std::fabs((float)((y_bot + h_i / 2) - center_y));
-        Uint8 alpha = (Uint8)std::clamp((int)(235.0f - std::max(0.0f, dist - 70.0f) * 1.15f), 55, 235);
+        float base_alpha = std::clamp(235.0f - std::max(0.0f, dist - 70.0f) * 1.15f, 55.0f, 235.0f);
         for (size_t k = 0; k < entry.dim_lines.size(); k++) {
+            int ly = y_bot + (int)k * dim_step;
+            if (settled && (ly < 14 || ly + dim_step > 466)) continue;
+            float edge_dist = std::min((float)(ly - 12), (float)(468 - (ly + dim_step)));
+            float edge_fade = std::clamp(edge_dist / 56.0f, 0.0f, 1.0f);
+            Uint8 line_alpha = (Uint8)std::clamp((int)std::lround(base_alpha * edge_fade), 0, 255);
+            if (line_alpha < 12) continue;
             text(r, f.head, entry.dim_lines[k].text, g_theme_cur.lyrics_dim,
-                 348, y_bot + (int)k * dim_step, 0, false, false, alpha);
+                 348, ly, 0, false, false, line_alpha);
         }
         y_bot += h_i + verse_gap;
     }
@@ -1945,6 +2094,43 @@ static void draw_player(SDL_Renderer* r, const UiFonts& f, const PlayerData& p, 
 
     if (v == V_CD) {
         cover_panel(r, f, cover, p.album_title.empty() ? "CD de audio" : p.album_title);
+        if (can_open_rip(p)) {
+            const RipData& rd = p.rip;
+            bool is_done = (rd.rip_status == "done");
+            bool is_err = (rd.rip_status == "error");
+            SDL_Color dot_col = is_done ? SDL_Color{0x2E, 0xE6, 0xA6, 255}
+                               : is_err ? SDL_Color{0xFF, 0x55, 0x55, 255}
+                                        : g_theme_cur.accent;
+            if (rd.active) {
+                float pulse = 0.5f + 0.5f * std::sin(now * 0.006f);
+                dot_col = lerp_color(dot_col, UI_WHITE, 0.45f * pulse);
+            }
+            SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+            fill(r, 0, 438, 480, 42, {g_theme_cur.bg_deep.r, g_theme_cur.bg_deep.g, g_theme_cur.bg_deep.b, 225});
+            SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_NONE);
+            fill(r, 0, 438, 480, 1, lerp_color(g_theme_cur.bg_mid, UI_WHITE, 0.22f));
+            fill(r, 14, 453, 8, 8, dot_col);
+            int total_t = rd.total_tracks > 0 ? rd.total_tracks : (int)p.tracks.size();
+            int disc_pct_i = (int)std::lround(std::clamp(rd.disc_pct, 0.0, 100.0));
+            std::string pill;
+            if (is_done) {
+                pill = "RIPEO COMPLETADO · " + std::to_string(total_t) + "/" + std::to_string(total_t);
+            } else if (is_err) {
+                pill = "ERROR EN RIPEO";
+            } else {
+                pill = "RIPEANDO FLAC · " + std::to_string(disc_pct_i) + "%";
+                if (total_t > 0) {
+                    pill += " (" + std::to_string(rd.completed_tracks) + "/" + std::to_string(total_t) + ")";
+                }
+            }
+            text(r, f.small, pill, UI_WHITE, 30, 449, 340);
+            text(r, f.small, "^ Subir", g_theme_cur.accent_soft, 466, 449, 96, true);
+            int bar_w = (int)std::lround(480.0 * std::clamp(rd.disc_pct, 0.0, 100.0) / 100.0);
+            fill(r, 0, 476, 480, 4, lerp_color(g_theme_cur.bg_deep, UI_INK, 0.55f));
+            if (bar_w > 0) fill(r, 0, 476, bar_w, 4, is_done ? SDL_Color{0x2E, 0xE6, 0xA6, 255} : g_theme_cur.accent);
+            // Pushed after cover_panel() so reverse hit-test selects A_GO_RIP over A_LYRICS
+            g_hits.push_back({{0, 434, 480, 46}, A_GO_RIP, 0});
+        }
         header(r, f, 480,
                p.album_title.empty() ? "Álbum desconocido" : p.album_title,
                (p.error_message.empty() || p.state != "error") ? p.album_artist : p.error_message);
@@ -2041,6 +2227,9 @@ static void draw_player(SDL_Renderer* r, const UiFonts& f, const PlayerData& p, 
         text(r, f.body, p.album_artist, lerp_color(UI_INK, UI_PAPER, 0.3f), 16, 246, 288);
         fill(r, 16, 280, 288, 8, UI_LINE);
         fill(r, 16, 280, (int)(288 * prog), 8, g_theme_cur.accent);
+        if (!bt && p.track_duration > 0) {
+            g_hits.push_back({{16, 264, 288, 36}, A_SEEK, p.current_track});
+        }
         text(r, f.body, format_time(display_elapsed), UI_INK, 16, 294);
         text(r, f.body, format_time(p.track_duration), UI_INK, 304, 294, 0, true);
         transport(r, 328, playing, now);
@@ -2067,9 +2256,475 @@ static void draw_player(SDL_Renderer* r, const UiFonts& f, const PlayerData& p, 
     }
 }
 
+// ===== DAC Y VOLUMEN (estilo "Contraportada") =====
+static const int VOL_Y = 72, VOL_H = 316;
+
+static void row(SDL_Renderer* r, const UiFonts& f, int y, const std::string& k, const std::string& v) {
+    int kw = text(r, f.body, k, UI_INK, 496, y + 14);
+    text(r, f.body, v, UI_INK, 784, y + 14, std::max(40, 276 - kw), true);
+    fill(r, 480, y + 47, 320, 1, UI_LINE);
+}
+
+static void draw_dac(SDL_Renderer* r, const UiFonts& f, const RealDacInfo& d, Uint32 now) {
+    g_hits.clear();
+    fill(r, 0, 0, 800, 480, UI_PAPER);
+    fill(r, 0, 0, 480, 480, UI_INK);
+    text(r, f.title, d.card_name, UI_WHITE, 32, 352, 416);
+    text(r, f.head, d.connected ? "Conectado y activo" : "Desconectado", UI_WHITE, 32, 400, 416);
+    text(r, f.body, d.card_desc, UI_WHITE, 32, 436, 416);
+    header(r, f, 480, "DAC", "Ficha técnica");
+    row(r, f, 88, "Salida", d.alsa_device);
+    row(r, f, 136, "Fuente", d.active_source);
+    row(r, f, 184, "Formato", d.current_format);
+    row(r, f, 232, "Máximo", d.max_format);
+    row(r, f, 280, "Frecuencias", d.rates_summary);
+    row(r, f, 328, "Kernel", d.playback_status);
+    button(r, f.body, {480, 416, 160, 64}, "Volumen", A_GO_VOL, UI_PAPER, UI_INK, now);
+    button(r, f.body, {640, 416, 160, 64}, "Reproductor", A_GO_PLAYER, UI_PAPER, UI_INK, now);
+    fill(r, 640, 416, 1, 64, UI_LINE);
+}
+
+static void draw_volume(SDL_Renderer* r, const UiFonts& f, int vl, int vr, bool ml, bool mr, Uint32 now) {
+    g_hits.clear();
+    fill(r, 0, 0, 800, 480, UI_PAPER);
+    for (int i = 0; i < 2; i++) {
+        int x = i ? 256 : 32, v = i ? vr : vl;
+        bool m = i ? mr : ml;
+        std::string ch = i ? "R" : "L";
+        text(r, f.title, ch + (m ? "  silencio" : "  " + std::to_string(v) + "%"), UI_INK, x, 24);
+        fill(r, x, VOL_Y, 192, VOL_H, UI_LINE);
+        int h = m ? 0 : VOL_H * v / 100;
+        fill(r, x, VOL_Y + VOL_H - h, 192, h, g_theme_cur.accent);
+        SDL_Rect q{x, 404, 192, 56};
+        button(r, f.body, q, (m ? "Activar " : "Silenciar ") + ch, i ? A_MUTE_R : A_MUTE_L,
+               m ? UI_INK : UI_PAPER, m ? UI_WHITE : UI_INK, now);
+    }
+    fill(r, 480, 0, 1, 480, UI_LINE);
+    bool bp = vl >= 100 && vr >= 100 && !ml && !mr;
+    header(r, f, 480, "Volumen", "Salida directa al DAC");
+    row(r, f, 88, "Estado", bp ? "Bit-perfect" : (ml || mr) ? "Silenciado" : "Atenuado");
+    int a = ml ? 0 : vl, b = mr ? 0 : vr;
+    row(r, f, 136, "Balance", a == b ? "Centro" : a > b ? "Izquierda" : "Derecha");
+    button(r, f.head, {480, 288, 320, 64}, "Restaurar 100 %", A_RESET, g_theme_cur.accent, UI_WHITE, now);
+    button(r, f.head, {480, 352, 320, 64}, (ml && mr) ? "Activar ambos" : "Silenciar ambos", A_MUTE_BOTH, UI_PAPER, UI_INK, now);
+    button(r, f.body, {480, 416, 160, 64}, "Ficha DAC", A_GO_DAC, UI_PAPER, UI_INK, now);
+    button(r, f.body, {640, 416, 160, 64}, "Reproductor", A_GO_PLAYER, UI_PAPER, UI_INK, now);
+    fill(r, 640, 416, 1, 64, UI_LINE);
+}
+
+// ===== RIPEO BIT-PERFECT FLAC (SCREEN_RIP, estilo "Contraportada") =====
+static std::string format_mb(uint64_t bytes) {
+    double mb = (double)bytes / (1024.0 * 1024.0);
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(mb >= 100.0 ? 0 : 1) << mb;
+    return oss.str();
+}
+
+static std::string format_eta(int eta_sec) {
+    if (eta_sec < 0) return "--:--";
+    return format_time((double)eta_sec);
+}
+
+static std::string format_gb(double gb) {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(gb >= 100.0 ? 0 : 1) << gb;
+    return oss.str();
+}
+
+static std::string rip_phase_badge(const RipData& rd) {
+    if (rd.rip_status == "done") return "COMPLETADO";
+    if (rd.rip_status == "error") return "ERROR";
+    if (rd.rip_status == "cancelled") return "CANCELADO";
+    if (rd.rip_status == "encoding") return "CODIFICANDO FLAC -8";
+    if (rd.rip_status == "verifying") return "VERIFICANDO";
+    if (rd.rip_status == "saving") return "GUARDANDO NFS";
+    if (rd.speed_x > 0.05) {
+        std::ostringstream oss;
+        oss << "RIPEANDO " << std::fixed << std::setprecision(1) << rd.speed_x << "x";
+        return oss.str();
+    }
+    return "RIPEANDO FLAC";
+}
+
+static void draw_rip(SDL_Renderer* r, const UiFonts& f, const PlayerData& p,
+                     SDL_Texture* cover, Uint32 now) {
+    const RipData& rd = p.rip;
+    g_hits.clear();
+    fill(r, 0, 0, 800, 480, UI_PAPER);
+
+    bool is_done = (rd.rip_status == "done");
+    bool is_err = (rd.rip_status == "error");
+    SDL_Color ok_green{0x2E, 0xE6, 0xA6, 255};
+    SDL_Color err_red{0xFF, 0x55, 0x55, 255};
+    SDL_Color cancel_red{0xD9, 0x38, 0x38, 255};
+    SDL_Color state_col = is_done ? ok_green : (is_err ? err_red : g_theme_cur.accent);
+    SDL_Color bar_track = lerp_color(g_theme_cur.bg_deep, UI_INK, 0.50f);
+
+    // --- COLUMNA IZQUIERDA (0..479): Degradado dinámico + progreso + pistas ---
+    draw_vertical_gradient(r, 0, 0, 480, 480, g_theme_cur.bg_mid, g_theme_cur.bg_deep);
+
+    // 1. Barra superior swipe-down (y=0..46)
+    fill(r, 204, 10, 72, 4, lerp_color(g_theme_cur.bg_mid, UI_WHITE, 0.40f));
+    SDL_Color dot_col = state_col;
+    if (rd.active) {
+        float pulse = 0.5f + 0.5f * std::sin(now * 0.006f);
+        dot_col = lerp_color(state_col, UI_WHITE, 0.45f * pulse);
+    }
+    fill(r, 24, 26, 8, 8, dot_col);
+    std::string top_label = is_done ? "RIPEO COMPLETADO · FLAC -8"
+                          : is_err  ? "ERROR EN RIPEO · FLAC -8"
+                                    : "RIPEO BIT-PERFECT · FLAC -8";
+    text(r, f.small, top_label, UI_WHITE, 40, 22, 290);
+    text(r, f.small, "v Volver al CD", g_theme_cur.lyrics_dim, 456, 22, 130, true);
+    g_hits.push_back({{0, 0, 480, 46}, A_GO_PLAYER, 0});
+
+    // 2. Cabecera del álbum (y=54..152)
+    fill(r, 22, 54, 92, 92, state_col);
+    if (cover) {
+        SDL_Rect dst{24, 56, 88, 88};
+        SDL_RenderCopy(r, cover, nullptr, &dst);
+    } else {
+        fill(r, 24, 56, 88, 88, g_theme_cur.bg_deep);
+        fill(r, 24, 128, 36, 4, g_theme_cur.accent);
+        text(r, f.title, "CD", UI_WHITE, 68, 84, 72, false, true);
+    }
+    std::string alb = p.album_title.empty() ? "Álbum de audio" : p.album_title;
+    std::string art = p.album_artist.empty() ? "Artista desconocido" : p.album_artist;
+    text(r, f.title, alb, UI_WHITE, 128, 54, 328);
+    text(r, f.head, art, g_theme_cur.accent_soft, 128, 88, 328);
+
+    std::string badge = rip_phase_badge(rd);
+    int badge_w = std::min(286, measure_utf8(f.small, badge) + 22);
+    fill(r, 128, 120, badge_w, 26, lerp_color(g_theme_cur.bg_deep, state_col, 0.32f));
+    fill(r, 128, 120, 4, 26, state_col);
+    text(r, f.small, badge, UI_WHITE, 140, 125, badge_w - 18);
+    if (rd.active) {
+        draw_mini_eq(r, 430, 142, 16, true, now, state_col);
+    }
+
+    // 3. Separador sutil
+    fill(r, 24, 160, 432, 1, lerp_color(g_theme_cur.bg_mid, UI_WHITE, 0.18f));
+
+    // 4. Bloque Progreso del Disco (y=170..294)
+    int total_t = rd.total_tracks > 0 ? rd.total_tracks : (int)p.tracks.size();
+    int done_t = std::clamp(rd.completed_tracks, 0, total_t > 0 ? total_t : rd.completed_tracks);
+    double disc_pct = std::clamp(rd.disc_pct, 0.0, 100.0);
+    int disc_pct_i = (int)std::lround(disc_pct);
+
+    text(r, f.small, "PROGRESO DEL DISCO", g_theme_cur.lyrics_dim, 24, 170, 240);
+    std::string tracks_label = std::to_string(done_t) + " / " + std::to_string(total_t) + " pistas";
+    text(r, f.head, tracks_label, UI_WHITE, 456, 168, 200, true);
+
+    text(r, f.big, std::to_string(disc_pct_i) + "%", UI_WHITE, 24, 194, 190);
+    std::string eta_line = is_done ? "Disco completado"
+                         : is_err  ? "Proceso detenido"
+                                   : ("ETA " + format_eta(rd.eta_seconds));
+    text(r, f.head, eta_line, is_done ? ok_green : (is_err ? err_red : g_theme_cur.accent_soft), 456, 198, 250, true);
+    std::string size_line = format_mb(rd.bytes_written) + " MB";
+    if (rd.est_total_bytes > 0) size_line += " / " + format_mb(rd.est_total_bytes) + " MB";
+    text(r, f.small, size_line, g_theme_cur.lyrics_dim, 456, 226, 250, true);
+
+    // Barra principal del disco (x=24, y=252, w=432, h=18)
+    fill(r, 24, 252, 432, 18, bar_track);
+    int disc_fill_w = (int)std::lround(432.0 * disc_pct / 100.0);
+    if (disc_fill_w > 0) {
+        fill(r, 24, 252, disc_fill_w, 18, state_col);
+        if (disc_pct > 0.0 && disc_pct < 100.0 && disc_fill_w >= 3) {
+            fill(r, 24 + disc_fill_w - 3, 252, 3, 18, UI_WHITE);
+        }
+    }
+
+    // Matriz visual por pista (x=24, y=278, w=432, h=10)
+    int n_seg = total_t > 0 ? total_t : (int)rd.track_states.size();
+    if (n_seg > 0) {
+        int gap = (n_seg > 24) ? 1 : 2;
+        int avail = 432 - gap * (n_seg - 1);
+        for (int i = 0; i < n_seg; i++) {
+            int sx0 = 24 + (i * avail) / n_seg + i * gap;
+            int sx1 = 24 + ((i + 1) * avail) / n_seg + i * gap;
+            int sw = std::max(2, sx1 - sx0);
+            std::string st = (i < (int)rd.track_states.size()) ? rd.track_states[i] : "";
+            if (st.empty()) {
+                if (i < done_t) st = "done";
+                else if (rd.active && (i + 1) == rd.rip_track) st = "active";
+                else st = "pending";
+            }
+            SDL_Color sc = lerp_color(g_theme_cur.bg_mid, UI_WHITE, 0.16f);
+            if (st == "verified") sc = ok_green;
+            else if (st == "done") sc = g_theme_cur.accent_soft;
+            else if (st == "error") sc = err_red;
+            else if (st == "active") {
+                float p_act = 0.5f + 0.5f * std::sin(now * 0.008f);
+                sc = lerp_color(g_theme_cur.accent, UI_WHITE, 0.25f + 0.55f * p_act);
+            }
+            fill(r, sx0, 278, sw, 10, sc);
+        }
+    }
+
+    // 5. Tarjeta Pista Actual (x=24, y=304, w=432, h=108)
+    fill(r, 24, 304, 432, 108, lerp_color(g_theme_cur.bg_deep, UI_INK, 0.35f));
+    fill(r, 24, 304, 4, 108, state_col);
+
+    int tr_num = rd.rip_track > 0 ? rd.rip_track : p.current_track;
+    std::ostringstream tr_hdr;
+    if (is_done) tr_hdr << "TODAS LAS PISTAS VERIFICADAS";
+    else if (is_err) tr_hdr << "PISTA " << std::setfill('0') << std::setw(2) << tr_num << " · INCIDENCIA";
+    else tr_hdr << "PISTA " << std::setfill('0') << std::setw(2) << tr_num << " EN CURSO";
+    text(r, f.small, tr_hdr.str(), is_done ? ok_green : (is_err ? err_red : g_theme_cur.accent_soft), 40, 314, 300);
+
+    double tr_pct = std::clamp(rd.track_pct, 0.0, 100.0);
+    text(r, f.head, std::to_string((int)std::lround(tr_pct)) + "%", UI_WHITE, 442, 312, 90, true);
+
+    std::string tr_title = rd.rip_track_title;
+    double tr_dur = 0.0;
+    for (const auto& ti : p.tracks) {
+        if (ti.track_num == tr_num) {
+            if (tr_title.empty()) tr_title = ti.title;
+            tr_dur = ti.duration;
+            break;
+        }
+    }
+    if (tr_title.empty()) tr_title = "Pista " + std::to_string(tr_num);
+    text(r, f.head, tr_title, UI_WHITE, 40, 337, 326);
+    if (tr_dur > 0.0) {
+        text(r, f.small, format_time(tr_dur), g_theme_cur.lyrics_dim, 442, 342, 70, true);
+    }
+
+    // Barra de pista actual (x=40, y=368, w=402, h=12)
+    fill(r, 40, 368, 402, 12, bar_track);
+    int tr_fill_w = (int)std::lround(402.0 * tr_pct / 100.0);
+    if (tr_fill_w > 0) {
+        fill(r, 40, 368, tr_fill_w, 12, state_col);
+        if (tr_pct > 0.0 && tr_pct < 100.0 && tr_fill_w >= 3) {
+            fill(r, 40 + tr_fill_w - 3, 368, 3, 12, UI_WHITE);
+        }
+    }
+    std::string stage_txt = is_err && !rd.rip_error.empty() ? rd.rip_error
+                          : !rd.rip_stage.empty()           ? rd.rip_stage
+                                                            : (is_done ? "Archivos verificados en NFS" : "Esperando datos del lector");
+    text(r, f.small, stage_txt, is_err ? err_red : g_theme_cur.lyrics_dim, 40, 388, 402);
+
+    // 6. Pie Destino NFS (y=424..468)
+    text(r, f.small, "DESTINO NFS", g_theme_cur.accent_soft, 24, 424, 200);
+    std::string dest = rd.dest_dir.empty() ? "/srv/data500gb/CDRIP/" : rd.dest_dir;
+    text(r, f.small, dest, UI_WHITE, 24, 445, 432);
+
+    // --- COLUMNA DERECHA (480..799): Ficha técnica "Contraportada" ---
+    fill(r, 480, 0, 1, 480, UI_LINE);
+    std::string sub_txt = is_done ? "Completado · 0 errores"
+                        : is_err  ? "Revisar incidencia"
+                                  : "Bit-perfect · En curso";
+    header(r, f, 480, "Ripeo FLAC", sub_txt);
+
+    std::string speed_val = "--";
+    if (rd.speed_x > 0.0 || rd.bitrate_mbps > 0.0) {
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(1) << rd.speed_x << "x";
+        if (rd.bitrate_mbps > 0.0) {
+            oss << " · " << std::setprecision(2) << rd.bitrate_mbps << " Mbps";
+        }
+        speed_val = oss.str();
+    }
+    std::string saved_val = format_mb(rd.bytes_written) + " MB";
+    if (rd.nfs_free_gb > 0.0) saved_val += " · " + format_gb(rd.nfs_free_gb) + " GB";
+
+    std::string ar_val = rd.accuraterip_label;
+    if (ar_val.empty()) {
+        if (rd.accuraterip_checked > 0) {
+            ar_val = std::to_string(rd.accuraterip_ok) + "/" + std::to_string(rd.accuraterip_checked) + " verificadas";
+        } else {
+            ar_val = "Pendiente";
+        }
+    }
+
+    row(r, f, 88,  "Velocidad",   speed_val);
+    row(r, f, 136, "Formato",     rd.format_label.empty() ? "FLAC -8 · 16b/44.1k" : rd.format_label);
+    row(r, f, 184, "VPS",         rd.server_label.empty() ? "192.168.0.205" : rd.server_label);
+    row(r, f, 232, "Integridad",  rd.integrity_label.empty() ? (is_done ? "SHA-256 + MD5 OK" : "Pendiente") : rd.integrity_label);
+    row(r, f, 280, "AccurateRip", ar_val);
+    row(r, f, 328, "Guardado",    saved_val);
+
+    // Mini barra de salud de buffer óptico (y=378..412)
+    int buf_pct = std::clamp(p.buffer_fill_pct, 0, 100);
+    text(r, f.small, "Buffer óptico", lerp_color(UI_INK, UI_PAPER, 0.25f), 496, 381, 180);
+    text(r, f.small, std::to_string(buf_pct) + "%", UI_INK, 784, 381, 80, true);
+    fill(r, 496, 401, 288, 6, UI_LINE);
+    if (buf_pct > 0) {
+        fill(r, 496, 401, (int)std::lround(288.0 * buf_pct / 100.0), 6, g_theme_cur.accent);
+    }
+
+    // Botonera inferior (y=416..480)
+    if (rd.active) {
+        bool confirming = (now < g_rip_cancel_confirm_until);
+        button(r, f.body, {480, 416, 160, 64},
+               confirming ? "¿Confirmar?" : "Cancelar", A_RIP_CANCEL,
+               confirming ? cancel_red : UI_PAPER,
+               confirming ? UI_WHITE : UI_INK,
+               now,
+               confirming ? SDL_Color{0, 0, 0, 0} : cancel_red);
+    } else {
+        button(r, f.body, {480, 416, 160, 64}, "Cerrar", A_RIP_DISMISS, UI_PAPER, UI_INK, now);
+    }
+    button(r, f.body, {640, 416, 160, 64}, "Volver al CD", A_GO_PLAYER, UI_PAPER, UI_INK, now);
+    fill(r, 640, 416, 1, 64, UI_LINE);
+}
+
+// --- HEADLESS PREVIEW COVER & MOCK DATA ---
+static SDL_Surface* create_synthetic_preview_cover() {
+    SDL_Surface* surf = SDL_CreateRGBSurfaceWithFormat(0, 480, 480, 32, SDL_PIXELFORMAT_RGBA32);
+    if (!surf) return nullptr;
+    Uint8* px = static_cast<Uint8*>(surf->pixels);
+    for (int y = 0; y < 480; y++) {
+        float ty = y / 479.0f;
+        // City-pop coastal gradient: deep ocean teal -> sunlit turquoise -> warm coral horizon
+        SDL_Color top{0x0D, 0x3B, 0x4E, 255};
+        SDL_Color mid{0x1B, 0x8A, 0x9E, 255};
+        SDL_Color bot{0xF2, 0x8C, 0x5E, 255};
+        SDL_Color row_c = (ty < 0.62f)
+            ? lerp_color(top, mid, ty / 0.62f)
+            : lerp_color(mid, bot, (ty - 0.62f) / 0.38f);
+        for (int x = 0; x < 480; x++) {
+            float dx = (x - 240.0f) / 145.0f;
+            float dy = (y - 255.0f) / 145.0f;
+            float d2 = dx * dx + dy * dy;
+            SDL_Color c = row_c;
+            if (d2 < 1.0f && y < 328) {
+                float st = std::clamp((y - 110.0f) / 218.0f, 0.0f, 1.0f);
+                c = lerp_color({0xFF, 0xE6, 0x9E, 255}, {0xFF, 0x6F, 0x59, 255}, st);
+                // Retro horizontal sun stripes
+                if (y > 235 && ((y / 14) % 2 == 0)) c = row_c;
+            }
+            if (y >= 328) {
+                float sea_t = (y - 328.0f) / 152.0f;
+                c = lerp_color({0x10, 0x6A, 0x7B, 255}, {0x09, 0x26, 0x33, 255}, sea_t);
+                float wave = std::sin(x * 0.045f + y * 0.12f);
+                if (std::fabs(x - 240.0f) < (95.0f - sea_t * 35.0f) && wave > 0.35f) {
+                    c = lerp_color(c, {0xFF, 0xB8, 0x78, 255}, 0.55f);
+                }
+            }
+            Uint8* p = px + y * surf->pitch + x * 4;
+            p[0] = c.r;
+            p[1] = c.g;
+            p[2] = c.b;
+            p[3] = 255;
+        }
+    }
+    return surf;
+}
+
+static int render_preview_bmp(const char* out_path, bool show_rip_screen, const UiFonts& ui_fonts) {
+    SDL_Surface* canvas = SDL_CreateRGBSurfaceWithFormat(0, 800, 480, 32, SDL_PIXELFORMAT_RGBA32);
+    if (!canvas) {
+        std::cerr << "[Preview] Failed to create 800x480 canvas: " << SDL_GetError() << std::endl;
+        return 1;
+    }
+    SDL_Renderer* sr = SDL_CreateSoftwareRenderer(canvas);
+    if (!sr) {
+        std::cerr << "[Preview] Failed to create software renderer: " << SDL_GetError() << std::endl;
+        SDL_FreeSurface(canvas);
+        return 1;
+    }
+
+    SDL_Surface* cov_surf = create_synthetic_preview_cover();
+    SDL_Texture* cov_tex = nullptr;
+    if (cov_surf) {
+        g_theme_cur = extract_palette_from_surface(cov_surf, make_palette_cd_default());
+        g_theme_target = g_theme_cur;
+        cov_tex = SDL_CreateTextureFromSurface(sr, cov_surf);
+        SDL_FreeSurface(cov_surf);
+    } else {
+        g_theme_cur = make_palette_cd_default();
+        g_theme_target = g_theme_cur;
+    }
+
+    PlayerData p;
+    p.state = "playing";
+    p.current_track = 4;
+    p.elapsed_time = 152.0;
+    p.track_duration = 246.0;
+    p.album_title = "Timely!!";
+    p.album_artist = "Anri";
+    p.track_title = "A HOPE FROM SAD STREET";
+    p.buffer_fill_pct = 78;
+    p.bit_perfect = true;
+    p.tracks = {
+        {1, 232.0, "CAT'S EYE", "Anri"},
+        {2, 246.0, "WINDY SUMMER", "Anri"},
+        {3, 272.0, "STAY BY ME", "Anri"},
+        {4, 246.0, "A HOPE FROM SAD STREET", "Anri"},
+        {5, 259.0, "YOU ARE NOT ALONE", "Anri"},
+        {6, 263.0, "悲しみがとまらない", "Anri"},
+        {7, 248.0, "SHYNESS BOY", "Anri"},
+        {8, 253.0, "LOST LOVE IN THE RAIN", "Anri"},
+        {9, 255.0, "DRIVING MY LOVE", "Anri"},
+        {10, 268.0, "GOOD-NIGHT FOR YOU", "Anri"},
+        {11, 241.0, "REMEMBER SUMMER DAYS", "Anri"},
+    };
+    p.rip.active = true;
+    p.rip.rip_status = "ripping";
+    p.rip.rip_stage = "Streaming PCM -> VPS FLAC -8 · verificando MD5";
+    p.rip.rip_track = 4;
+    p.rip.rip_track_title = "A HOPE FROM SAD STREET";
+    p.rip.track_pct = 62.0;
+    p.rip.disc_pct = 36.0;
+    p.rip.completed_tracks = 3;
+    p.rip.total_tracks = 11;
+    p.rip.speed_x = 2.0;
+    p.rip.bitrate_mbps = 2.82;
+    p.rip.eta_seconds = 862;
+    p.rip.bytes_written = 98775859ULL;
+    p.rip.est_total_bytes = 272629760ULL;
+    p.rip.nfs_free_gb = 313.0;
+    p.rip.dest_dir = "/srv/data500gb/CDRIP/Anri/Timely!!";
+    p.rip.server_label = "192.168.0.205 · 12 ms";
+    p.rip.format_label = "FLAC -8 · 16b/44.1k";
+    p.rip.integrity_label = "SHA-256 + MD5 OK";
+    p.rip.accuraterip_ok = 3;
+    p.rip.accuraterip_checked = 3;
+    p.rip.accuraterip_label = "3/3 verificadas";
+    p.rip.track_states = {
+        "verified", "verified", "verified", "active",
+        "pending", "pending", "pending", "pending",
+        "pending", "pending", "pending"
+    };
+
+    Uint32 fake_now = 1234;
+    if (show_rip_screen) {
+        draw_rip(sr, ui_fonts, p, cov_tex, fake_now);
+    } else {
+        draw_player(sr, ui_fonts, p, V_CD, cov_tex, nullptr, 152.0, fake_now, 0.016f);
+    }
+    SDL_RenderPresent(sr);
+
+    int save_rc = SDL_SaveBMP(canvas, out_path);
+    if (save_rc != 0) {
+        std::cerr << "[Preview] SDL_SaveBMP failed: " << SDL_GetError() << std::endl;
+    }
+
+    clear_text_cache();
+    if (g_grad_tex) { SDL_DestroyTexture(g_grad_tex); g_grad_tex = nullptr; g_grad_valid = false; }
+    if (cov_tex) SDL_DestroyTexture(cov_tex);
+    SDL_DestroyRenderer(sr);
+    SDL_FreeSurface(canvas);
+    return (save_rc == 0) ? 0 : 1;
+}
+
 int main(int argc, char* argv[]) {
-    (void)argc;
-    (void)argv;
+    std::string preview_out;
+    bool preview_mode = false;
+    bool preview_show_rip = true;
+    for (int i = 1; i < argc; i++) {
+        std::string arg = argv[i];
+        if (arg == "--preview-rip" && i + 1 < argc) {
+            preview_mode = true;
+            preview_show_rip = true;
+            preview_out = argv[++i];
+        } else if (arg == "--preview-cd-rip" && i + 1 < argc) {
+            preview_mode = true;
+            preview_show_rip = false;
+            preview_out = argv[++i];
+        }
+    }
 
     // Prevent duplicated/stale mouse events emitted from touchscreen event0
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
@@ -2084,6 +2739,10 @@ int main(int argc, char* argv[]) {
         std::cerr << "TTF_Init error: " << TTF_GetError() << std::endl;
         SDL_Quit();
         return 1;
+    }
+    int img_flags = IMG_INIT_JPG | IMG_INIT_PNG;
+    if ((IMG_Init(img_flags) & img_flags) != img_flags) {
+        std::cerr << "[Cover] IMG_Init warning: " << IMG_GetError() << std::endl;
     }
 
     std::vector<std::string> font_paths = {
@@ -2134,10 +2793,27 @@ int main(int argc, char* argv[]) {
     FontPair font_title = open_font_pair(26, true);
     FontPair font_header = open_font_pair(19, true);
     FontPair font_album = open_font_pair(16, false);
-    FontPair font_badge = open_font_pair(14, false);
-    FontPair font_mono = open_font_pair(16, false);
+    FontPair font_small = open_font_pair(13, false);
     FontPair font_big = open_font_pair(44, true);
-    UiFonts ui_fonts{font_big, font_title, font_header, font_album};
+    UiFonts ui_fonts{font_big, font_title, font_header, font_album, font_small};
+
+    auto close_font_pair = [](FontPair& fp) {
+        if (fp.main) { TTF_CloseFont(fp.main); fp.main = nullptr; }
+        if (fp.cjk) { TTF_CloseFont(fp.cjk); fp.cjk = nullptr; }
+    };
+
+    if (preview_mode) {
+        int rc = render_preview_bmp(preview_out.c_str(), preview_show_rip, ui_fonts);
+        close_font_pair(font_title);
+        close_font_pair(font_header);
+        close_font_pair(font_album);
+        close_font_pair(font_small);
+        close_font_pair(font_big);
+        TTF_Quit();
+        IMG_Quit();
+        SDL_Quit();
+        return rc;
+    }
 
     SDL_DisplayMode dm;
     int screen_w = 800;
@@ -2169,8 +2845,8 @@ int main(int argc, char* argv[]) {
 
     SDL_Texture* loading_disc_tex = create_loading_disc_tex(renderer);
     std::thread net_thread(network_worker_func);
+    std::thread cover_thread(cover_worker_func);
 
-    int center_x = screen_w / 2;
     Uint32 last_touch_action_time = 0;
 
     SDL_Texture* cover_tex = nullptr;
@@ -2183,6 +2859,7 @@ int main(int argc, char* argv[]) {
     SDL_Texture* cd_tex = nullptr;
     ThemePalette cd_palette = make_palette_cd_default();
     bool has_cd_palette = false;
+    bool cd_tex_for_bt = false;
     int cd_gen = -1;
 
     int last_view = -1;
@@ -2192,6 +2869,7 @@ int main(int argc, char* argv[]) {
     PanelScreen last_screen = g_current_screen;
     Uint32 screen_since = 0;
     int screen_slide_dir = 0;
+    int screen_slide_axis = 0; // 0 = horizontal (X), 1 = vertical (Y)
 
     RealDacInfo cached_dac;
     Uint32 last_dac_poll = 0;
@@ -2201,6 +2879,12 @@ int main(int argc, char* argv[]) {
     Uint32 touch_down_time = 0;
     bool touch_is_down = false;
 
+    double ui_clock_pos = 0.0;
+    bool ui_clock_valid = false;
+    bool ui_clock_bt = false;
+    int ui_clock_track = -1;
+    std::string ui_clock_title;
+
     Uint32 prev_tick = SDL_GetTicks();
     SDL_Event ev;
     while (g_running) {
@@ -2208,12 +2892,14 @@ int main(int argc, char* argv[]) {
         float dt = std::clamp((now - prev_tick) / 1000.0f, 0.001f, 0.1f);
         prev_tick = now;
 
-        auto switch_screen = [&](PanelScreen next, int dir) {
+        auto switch_screen = [&](PanelScreen next, int dir, int axis = 0) {
             if (next != g_current_screen) {
                 last_screen = g_current_screen;
                 g_current_screen = next;
                 screen_since = now;
                 screen_slide_dir = dir;
+                screen_slide_axis = axis;
+                g_rip_cancel_confirm_until = 0;
             }
         };
 
@@ -2240,6 +2926,17 @@ int main(int argc, char* argv[]) {
                 } else if (ev.key.keysym.sym == SDLK_LEFT || ev.key.keysym.sym == SDLK_a) {
                     if (g_current_screen == SCREEN_VOLUME) switch_screen(SCREEN_DAC, -1);
                     else if (g_current_screen == SCREEN_DAC) switch_screen(SCREEN_PLAYER, -1);
+                } else if (ev.key.keysym.sym == SDLK_UP || ev.key.keysym.sym == SDLK_w) {
+                    if (g_current_screen == SCREEN_PLAYER) {
+                        PlayerData cur;
+                        {
+                            std::lock_guard<std::mutex> lk(g_state_mutex);
+                            cur = g_player;
+                        }
+                        if (can_open_rip(cur)) switch_screen(SCREEN_RIP, 1, 1);
+                    }
+                } else if (ev.key.keysym.sym == SDLK_DOWN || ev.key.keysym.sym == SDLK_s) {
+                    if (g_current_screen == SCREEN_RIP) switch_screen(SCREEN_PLAYER, -1, 1);
                 }
             } else if (ev.type == SDL_MOUSEBUTTONDOWN || ev.type == SDL_FINGERDOWN) {
                 if (ev.type == SDL_MOUSEBUTTONDOWN && ev.button.which == SDL_TOUCH_MOUSEID) continue;
@@ -2253,84 +2950,52 @@ int main(int argc, char* argv[]) {
                 touch_down_time = now;
                 touch_is_down = true;
 
-                if (g_current_screen == SCREEN_DAC) {
-                    if (touch_x >= 16 && touch_x <= 170 && touch_y >= 9 && touch_y <= 52) {
-                        switch_screen(SCREEN_PLAYER, -1);
+                if (g_current_screen == SCREEN_DAC || g_current_screen == SCREEN_VOLUME) {
+                    SDL_Point pt{touch_x, touch_y};
+                    bool hit = false;
+                    for (const Hit& h : g_hits) {
+                        if (!SDL_PointInRect(&pt, &h.r)) continue;
+                        hit = true;
+                        g_pressed_act = h.a;
+                        g_pressed_until = now + 160;
+                        if (h.a == A_GO_PLAYER) {
+                            switch_screen(SCREEN_PLAYER, g_current_screen == SCREEN_DAC ? -1 : 1);
+                        } else if (h.a == A_GO_DAC) {
+                            switch_screen(SCREEN_DAC, -1);
+                        } else if (h.a == A_GO_VOL) {
+                            switch_screen(SCREEN_VOLUME, 1);
+                        } else if (h.a == A_MUTE_L || h.a == A_MUTE_R || h.a == A_MUTE_BOTH) {
+                            std::lock_guard<std::mutex> lk(g_state_mutex);
+                            bool both = !(g_player.mute_l && g_player.mute_r);
+                            if (h.a == A_MUTE_L) g_player.mute_l = !g_player.mute_l;
+                            else if (h.a == A_MUTE_R) g_player.mute_r = !g_player.mute_r;
+                            else g_player.mute_l = g_player.mute_r = both;
+                            const char* ch = (h.a == A_MUTE_L) ? "L" : (h.a == A_MUTE_R) ? "R" : "both";
+                            queue_action("/api/volume/mute", std::string("{\"channel\": \"") + ch + "\"}");
+                        } else if (h.a == A_RESET) {
+                            std::lock_guard<std::mutex> lk(g_state_mutex);
+                            g_player.vol_l = g_player.vol_r = 100;
+                            g_player.mute_l = g_player.mute_r = false;
+                            queue_action("/api/volume/reset", "{}");
+                        }
                         last_touch_action_time = now;
                         touch_is_down = false;
-                    } else if (touch_x >= (screen_w - 180) && touch_x <= screen_w && touch_y >= 9 && touch_y <= 52) {
-                        switch_screen(SCREEN_VOLUME, 1);
-                        last_touch_action_time = now;
-                        touch_is_down = false;
+                        break;
                     }
-                } else if (g_current_screen == SCREEN_VOLUME) {
-                    if (touch_x >= 16 && touch_x <= 170 && touch_y >= 9 && touch_y <= 52) {
-                        switch_screen(SCREEN_DAC, -1);
-                        last_touch_action_time = now;
-                        touch_is_down = false;
-                    } else if (touch_x >= (screen_w - 180) && touch_x <= screen_w && touch_y >= 9 && touch_y <= 52) {
-                        switch_screen(SCREEN_PLAYER, 1);
-                        last_touch_action_time = now;
-                        touch_is_down = false;
-                    } else if (touch_x >= 120 && touch_x <= 270 && touch_y >= 120 && touch_y <= 355) {
-                        g_dragging_vol_l = true;
-                        double frac = std::clamp(1.0 - (double)(touch_y - 125) / 220.0, 0.0, 1.0);
-                        int nv = (int)std::round(frac * 100.0);
+                    bool in_l = (touch_x >= 32 && touch_x < 224);
+                    bool in_r = (touch_x >= 256 && touch_x < 448);
+                    if (!hit && g_current_screen == SCREEN_VOLUME && (in_l || in_r) &&
+                        touch_y >= VOL_Y - 10 && touch_y <= VOL_Y + VOL_H + 10) {
+                        int nv = (int)std::round(std::clamp(1.0 - (double)(touch_y - VOL_Y) / VOL_H, 0.0, 1.0) * 100.0);
+                        const char* c = in_l ? "l" : "r";
                         {
                             std::lock_guard<std::mutex> lk(g_state_mutex);
-                            g_player.vol_l = nv;
-                            g_player.mute_l = false;
+                            (in_l ? g_player.vol_l : g_player.vol_r) = nv;
+                            (in_l ? g_player.mute_l : g_player.mute_r) = false;
                         }
-                        queue_action("/api/volume", "{\"vol_l\": " + std::to_string(nv) + ", \"mute_l\": false}");
+                        (in_l ? g_dragging_vol_l : g_dragging_vol_r) = true;
+                        queue_action("/api/volume", std::string("{\"vol_") + c + "\": " + std::to_string(nv) + ", \"mute_" + c + "\": false}");
                         last_touch_action_time = now;
-                    } else if (touch_x >= 530 && touch_x <= 680 && touch_y >= 120 && touch_y <= 355) {
-                        g_dragging_vol_r = true;
-                        double frac = std::clamp(1.0 - (double)(touch_y - 125) / 220.0, 0.0, 1.0);
-                        int nv = (int)std::round(frac * 100.0);
-                        {
-                            std::lock_guard<std::mutex> lk(g_state_mutex);
-                            g_player.vol_r = nv;
-                            g_player.mute_r = false;
-                        }
-                        queue_action("/api/volume", "{\"vol_r\": " + std::to_string(nv) + ", \"mute_r\": false}");
-                        last_touch_action_time = now;
-                    } else if (touch_x >= 120 && touch_x <= 280 && touch_y >= 355 && touch_y <= 430) {
-                        {
-                            std::lock_guard<std::mutex> lk(g_state_mutex);
-                            g_player.mute_l = !g_player.mute_l;
-                        }
-                        queue_action("/api/volume/mute", "{\"channel\": \"L\"}");
-                        last_touch_action_time = now;
-                    } else if (touch_x >= 500 && touch_x <= 680 && touch_y >= 355 && touch_y <= 430) {
-                        {
-                            std::lock_guard<std::mutex> lk(g_state_mutex);
-                            g_player.mute_r = !g_player.mute_r;
-                        }
-                        queue_action("/api/volume/mute", "{\"channel\": \"R\"}");
-                        last_touch_action_time = now;
-                    } else if (touch_x >= 260 && touch_x <= 540 && touch_y >= 225 && touch_y <= 290) {
-                        {
-                            std::lock_guard<std::mutex> lk(g_state_mutex);
-                            g_player.vol_l = 100;
-                            g_player.vol_r = 100;
-                            g_player.mute_l = false;
-                            g_player.mute_r = false;
-                        }
-                        queue_action("/api/volume/reset", "{}");
-                        last_touch_action_time = now;
-                    } else if (touch_x >= 260 && touch_x <= 540 && touch_y >= 292 && touch_y <= 348) {
-                        {
-                            std::lock_guard<std::mutex> lk(g_state_mutex);
-                            bool both_m = !(g_player.mute_l && g_player.mute_r);
-                            g_player.mute_l = both_m;
-                            g_player.mute_r = both_m;
-                        }
-                        queue_action("/api/volume/mute", "{\"channel\": \"both\"}");
-                        last_touch_action_time = now;
-                    } else if (touch_x >= 260 && touch_x <= 540 && touch_y >= 350 && touch_y <= 405) {
-                        switch_screen(SCREEN_PLAYER, 1);
-                        last_touch_action_time = now;
-                        touch_is_down = false;
                     }
                 }
             } else if (ev.type == SDL_MOUSEMOTION || ev.type == SDL_FINGERMOTION) {
@@ -2338,7 +3003,7 @@ int main(int argc, char* argv[]) {
                 int move_y = (ev.type == SDL_MOUSEMOTION) ? ev.motion.y : (int)(ev.tfinger.y * screen_h);
                 if (g_current_screen == SCREEN_VOLUME) {
                     if (g_dragging_vol_l) {
-                        double frac = std::clamp(1.0 - (double)(move_y - 125) / 220.0, 0.0, 1.0);
+                        double frac = std::clamp(1.0 - (double)(move_y - VOL_Y) / VOL_H, 0.0, 1.0);
                         int nv = (int)std::round(frac * 100.0);
                         int old_v = 0;
                         {
@@ -2352,7 +3017,7 @@ int main(int argc, char* argv[]) {
                             queue_action("/api/volume", "{\"vol_l\": " + std::to_string(nv) + ", \"mute_l\": false}");
                         }
                     } else if (g_dragging_vol_r) {
-                        double frac = std::clamp(1.0 - (double)(move_y - 125) / 220.0, 0.0, 1.0);
+                        double frac = std::clamp(1.0 - (double)(move_y - VOL_Y) / VOL_H, 0.0, 1.0);
                         int nv = (int)std::round(frac * 100.0);
                         int old_v = 0;
                         {
@@ -2406,8 +3071,24 @@ int main(int argc, char* argv[]) {
                     int abs_dy = std::abs(dy);
                     Uint32 duration = now - touch_down_time;
 
-                    bool is_swipe = (abs_dx > 50 && abs_dx > abs_dy * 1.3 && duration < 700);
-                    if (is_swipe) {
+                    bool is_swipe_h = (abs_dx > 50 && abs_dx > abs_dy * 1.3 && duration < 700);
+                    bool is_swipe_v = (abs_dy > 50 && abs_dy > abs_dx * 1.3 && duration < 700);
+                    if (is_swipe_v) {
+                        if (dy < 0 && g_current_screen == SCREEN_PLAYER) {
+                            PlayerData cur;
+                            {
+                                std::lock_guard<std::mutex> lk(g_state_mutex);
+                                cur = g_player;
+                            }
+                            if (can_open_rip(cur)) {
+                                switch_screen(SCREEN_RIP, 1, 1);
+                                last_touch_action_time = now;
+                            }
+                        } else if (dy > 0 && g_current_screen == SCREEN_RIP) {
+                            switch_screen(SCREEN_PLAYER, -1, 1);
+                            last_touch_action_time = now;
+                        }
+                    } else if (is_swipe_h && g_current_screen != SCREEN_RIP) {
                         if (dx > 0) {
                             if (g_current_screen == SCREEN_PLAYER) switch_screen(SCREEN_DAC, -1);
                             else if (g_current_screen == SCREEN_DAC) switch_screen(SCREEN_VOLUME, -1);
@@ -2418,6 +3099,44 @@ int main(int argc, char* argv[]) {
                             else if (g_current_screen == SCREEN_PLAYER) switch_screen(SCREEN_VOLUME, 1);
                         }
                         last_touch_action_time = now;
+                    } else if (g_current_screen == SCREEN_RIP) {
+                        SDL_Point pt_down{touch_down_x, touch_down_y};
+                        SDL_Point pt_up{touch_up_x, touch_up_y};
+                        for (auto it = g_hits.rbegin(); it != g_hits.rend(); ++it) {
+                            if (!SDL_PointInRect(&pt_down, &it->r) && !SDL_PointInRect(&pt_up, &it->r)) {
+                                continue;
+                            }
+                            Act act = it->a;
+                            last_touch_action_time = now;
+                            g_pressed_act = act;
+                            g_pressed_until = now + 160;
+                            if (act == A_GO_PLAYER) {
+                                switch_screen(SCREEN_PLAYER, -1, 1);
+                            } else if (act == A_RIP_CANCEL) {
+                                if (now < g_rip_cancel_confirm_until) {
+                                    g_rip_cancel_confirm_until = 0;
+                                    {
+                                        std::lock_guard<std::mutex> lk(g_state_mutex);
+                                        g_player.rip.active = false;
+                                        g_player.rip.rip_status = "cancelled";
+                                        g_player.rip.rip_stage = "Ripeo cancelado por el usuario";
+                                    }
+                                    queue_action("/api/rip/cancel", "{}");
+                                    switch_screen(SCREEN_PLAYER, -1, 1);
+                                } else {
+                                    g_rip_cancel_confirm_until = now + 3000;
+                                }
+                            } else if (act == A_RIP_DISMISS) {
+                                {
+                                    std::lock_guard<std::mutex> lk(g_state_mutex);
+                                    g_player.rip.active = false;
+                                    g_player.rip.rip_status = "idle";
+                                }
+                                queue_action("/api/rip/dismiss", "{}");
+                                switch_screen(SCREEN_PLAYER, -1, 1);
+                            }
+                            break;
+                        }
                     } else if (g_current_screen == SCREEN_PLAYER) {
                         PlayerData cur;
                         {
@@ -2435,7 +3154,9 @@ int main(int argc, char* argv[]) {
                             g_pressed_act = act;
                             g_pressed_until = now + 160;
                             bool bt = cur.bluetooth_active;
-                            if (act == A_LYRICS) {
+                            if (act == A_GO_RIP) {
+                                switch_screen(SCREEN_RIP, 1, 1);
+                            } else if (act == A_LYRICS) {
                                 g_show_lyrics = !g_show_lyrics;
                             } else if (act == A_BT || (act == A_BACK && bt)) {
                                 std::lock_guard<std::mutex> lk(g_state_mutex);
@@ -2483,33 +3204,83 @@ int main(int argc, char* argv[]) {
 
         bool is_playing = (state_snap.state == "playing") ||
                           (state_snap.bluetooth_active && state_snap.bt_status == "playing");
-        double display_elapsed = state_snap.elapsed_time;
+        double raw_target = state_snap.elapsed_time;
         if (is_playing && status_tick > 0 && now >= status_tick) {
-            double extra = std::min(2.0, (now - status_tick) / 1000.0);
-            display_elapsed += extra;
-            if (state_snap.track_duration > 0) {
-                display_elapsed = std::min(display_elapsed, state_snap.track_duration);
+            raw_target += std::min(2.0, (now - status_tick) / 1000.0);
+        }
+        if (state_snap.track_duration > 0) {
+            raw_target = std::clamp(raw_target, 0.0, state_snap.track_duration);
+        } else {
+            raw_target = std::max(0.0, raw_target);
+        }
+
+        bool track_changed = !ui_clock_valid ||
+                             (state_snap.bluetooth_active != ui_clock_bt) ||
+                             (!state_snap.bluetooth_active && state_snap.current_track != ui_clock_track) ||
+                             (state_snap.bluetooth_active && state_snap.track_title != ui_clock_title);
+        if (track_changed) {
+            ui_clock_pos = raw_target;
+            ui_clock_valid = true;
+            ui_clock_bt = state_snap.bluetooth_active;
+            ui_clock_track = state_snap.current_track;
+            ui_clock_title = state_snap.track_title;
+        } else if (!is_playing) {
+            if (std::fabs(raw_target - ui_clock_pos) > 0.35 || raw_target == 0.0) {
+                ui_clock_pos = raw_target;
+            }
+        } else {
+            ui_clock_pos += (double)dt;
+            double err = raw_target - ui_clock_pos;
+            double snap_thresh = state_snap.bluetooth_active ? 1.2 : 0.6;
+            if (std::fabs(err) > snap_thresh) {
+                ui_clock_pos = raw_target;
+            } else if (err > 0.08) {
+                ui_clock_pos += err * std::min(1.0, (double)dt * 6.0);
+            } else if (err < -0.08) {
+                // Monotonic brake: slow to 0.5x speed until target catches up (never steps backward)
+                ui_clock_pos -= (double)dt * 0.5;
             }
         }
+        if (state_snap.track_duration > 0) {
+            ui_clock_pos = std::clamp(ui_clock_pos, 0.0, state_snap.track_duration);
+        } else {
+            ui_clock_pos = std::max(0.0, ui_clock_pos);
+        }
+        double display_elapsed = ui_clock_pos;
 
         // --- UPDATE COVER ART & DYNAMIC THEME PALETTE ---
         if (cd_gen != g_cover_gen) {
             std::string bytes_copy;
+            std::string url_copy;
+            bool bytes_bt = false;
             {
                 std::lock_guard<std::mutex> lk(g_cover_mutex);
                 cd_gen = g_cover_gen;
                 bytes_copy = g_cover_bytes;
+                bytes_bt = g_cover_bytes_bt;
+                url_copy = g_cover_bytes_url;
             }
             if (cd_tex) { SDL_DestroyTexture(cd_tex); cd_tex = nullptr; }
+            cd_tex_for_bt = bytes_bt;
             if (!bytes_copy.empty()) {
                 SDL_Surface* surf = IMG_Load_RW(SDL_RWFromConstMem(bytes_copy.data(), (int)bytes_copy.size()), 1);
                 if (surf) {
-                    cd_palette = extract_palette_from_surface(surf, make_palette_cd_default());
+                    int sw = surf->w;
+                    int sh = surf->h;
+                    cd_palette = extract_palette_from_surface(
+                        surf,
+                        cd_tex_for_bt ? make_palette_bt_default() : make_palette_cd_default()
+                    );
                     has_cd_palette = true;
                     cd_tex = SDL_CreateTextureFromSurface(renderer, surf);
                     SDL_FreeSurface(surf);
+                    std::cerr << "[Cover] Loaded " << sw << "x" << sh
+                              << " (" << bytes_copy.size() << " bytes) bt=" << (cd_tex_for_bt ? 1 : 0)
+                              << " url=" << url_copy << std::endl;
                 } else {
                     has_cd_palette = false;
+                    std::cerr << "[Cover] IMG_Load_RW failed: " << IMG_GetError()
+                              << " (" << bytes_copy.size() << " bytes) url=" << url_copy << std::endl;
                 }
             } else {
                 has_cd_palette = false;
@@ -2539,10 +3310,11 @@ int main(int argc, char* argv[]) {
             }
         }
 
+        bool remote_matches_mode = (cd_tex_for_bt == state_snap.bluetooth_active);
         if (state_snap.pc_audio_active) g_theme_target = make_palette_pc_default();
-        else if (state_snap.bluetooth_active) g_theme_target = has_bt_palette ? bt_palette : make_palette_bt_default();
+        else if (state_snap.bluetooth_active) g_theme_target = has_bt_palette ? bt_palette : ((has_cd_palette && remote_matches_mode) ? cd_palette : make_palette_bt_default());
         else if (state_snap.state == "no_disc") g_theme_target = make_palette_nodisc_default();
-        else g_theme_target = has_cd_palette ? cd_palette : make_palette_cd_default();
+        else g_theme_target = (has_cd_palette && remote_matches_mode) ? cd_palette : make_palette_cd_default();
 
         float color_lerp = std::min(1.0f, dt * 4.5f);
         g_theme_cur.bg_deep = lerp_color(g_theme_cur.bg_deep, g_theme_target.bg_deep, color_lerp);
@@ -2553,19 +3325,40 @@ int main(int argc, char* argv[]) {
         g_theme_cur.lyrics_active = lerp_color(g_theme_cur.lyrics_active, g_theme_target.lyrics_active, color_lerp);
         bool color_animating = !palette_close(g_theme_cur, g_theme_target);
 
-        // Screen slide transition offset (280 ms ease-out)
+        if (g_current_screen == SCREEN_RIP && !can_open_rip(state_snap)) {
+            switch_screen(SCREEN_PLAYER, -1, 1);
+        }
+
+        // Screen slide transition offset (280 ms ease-out, horizontal or vertical)
         float scr_t = std::min(1.0f, (now - screen_since) / 280.0f);
         bool screen_sliding = (scr_t < 1.0f && last_screen != g_current_screen);
         float scr_left = (1.0f - scr_t) * (1.0f - scr_t);
-        int screen_ox = screen_sliding ? (int)(screen_slide_dir * 64.0f * scr_left) : 0;
+        int screen_ox = (screen_sliding && screen_slide_axis == 0) ? (int)(screen_slide_dir * 64.0f * scr_left) : 0;
+        int screen_oy = (screen_sliding && screen_slide_axis == 1) ? (int)(screen_slide_dir * 96.0f * scr_left) : 0;
         (void)last_screen;
 
         // --- CLEAR BACKGROUND ---
-        set_color(renderer, (g_current_screen == SCREEN_PLAYER) ? UI_PAPER : CTP_BASE);
+        set_color(renderer, UI_PAPER);
         SDL_RenderClear(renderer);
 
-        SDL_Rect screen_vp{screen_ox, 0, screen_w, screen_h};
+        SDL_Rect screen_vp{screen_ox, screen_oy, screen_w, screen_h};
         SDL_RenderSetViewport(renderer, &screen_vp);
+
+        // =========================================================================
+        // SCREEN 4 (SWIPE UP): BIT-PERFECT FLAC RIP STATUS (SCREEN_RIP)
+        // =========================================================================
+        if (g_current_screen == SCREEN_RIP) {
+            SDL_Texture* active_cover = remote_matches_mode ? cd_tex : nullptr;
+            draw_rip(renderer, ui_fonts, state_snap, active_cover, now);
+
+            SDL_RenderSetViewport(renderer, nullptr);
+            SDL_RenderPresent(renderer);
+            bool ui_anim = screen_sliding || color_animating || (now < g_pressed_until);
+            Uint32 target = ui_anim ? 33 : (state_snap.rip.active ? 50 : 100);
+            Uint32 ft = SDL_GetTicks() - now;
+            if (ft < target) SDL_Delay(target - ft);
+            continue;
+        }
 
         // =========================================================================
         // SCREEN 2: CONNECTED ALSA DAC SCREEN (SCREEN_DAC)
@@ -2575,75 +3368,12 @@ int main(int argc, char* argv[]) {
                 cached_dac = detect_connected_dac(state_snap);
                 last_dac_poll = now;
             }
-            const RealDacInfo& dac = cached_dac;
-
-            SDL_Rect dac_top = {0, 0, screen_w, 54};
-            set_color(renderer, CTP_MANTLE);
-            SDL_RenderFillRect(renderer, &dac_top);
-            set_color(renderer, CTP_SURFACE0);
-            SDL_RenderDrawLine(renderer, 0, 54, screen_w, 54);
-
-            draw_rounded_rect(renderer, {16, 9, 148, 36}, 8, CTP_SURFACE0, true);
-            draw_icon_prev(renderer, 30, 27, 14, CTP_LAVENDER);
-            render_text(renderer, font_badge, "REPRODUCTOR", CTP_LAVENDER, 48, 19, false);
-
-            draw_icon_dac(renderer, center_x - 130, 20, 18, CTP_BLUE);
-            render_text(renderer, font_header, "INFORMACIÓN DEL DAC", CTP_TEXT, center_x, 12, true);
-
-            draw_circle_outline(renderer, center_x - 18, 38, 4, CTP_OVERLAY0);
-            draw_circle_filled(renderer, center_x, 38, 4, CTP_LAVENDER);
-            draw_circle_outline(renderer, center_x + 18, 38, 4, CTP_OVERLAY0);
-
-            draw_rounded_rect(renderer, {screen_w - 170, 9, 154, 36}, 8, CTP_SURFACE0, true);
-            render_text(renderer, font_badge, "VOLUMEN L/R", CTP_LAVENDER, screen_w - 156, 19, false);
-            draw_icon_next(renderer, screen_w - 30, 27, 14, CTP_LAVENDER);
-
-            int card1_x = 16, card1_y = 66, card1_w = (screen_w - 44) / 2, card1_h = 168;
-            draw_rounded_rect(renderer, {card1_x, card1_y, card1_w, card1_h}, 10, CTP_MANTLE, true);
-            draw_icon_dac(renderer, card1_x + 22, card1_y + 20, 16, CTP_MAUVE);
-            render_text(renderer, font_album, "DISPOSITIVO DETECTADO", CTP_MAUVE, card1_x + 38, card1_y + 12, false);
-            render_text(renderer, font_badge, "Nombre:", CTP_SUBTEXT0, card1_x + 18, card1_y + 42, false);
-            render_text(renderer, font_badge, dac.card_name, CTP_TEXT, card1_x + 82, card1_y + 42, false);
-            render_text(renderer, font_badge, "Salida:", CTP_SUBTEXT0, card1_x + 18, card1_y + 68, false);
-            render_text(renderer, font_badge, dac.alsa_device, CTP_LAVENDER, card1_x + 82, card1_y + 68, false);
-            render_text(renderer, font_badge, "Info:", CTP_SUBTEXT0, card1_x + 18, card1_y + 94, false);
-            std::string short_desc = dac.card_desc.empty() ? "Dispositivo USB ALSA" : dac.card_desc;
-            if (short_desc.size() > 32) short_desc = short_desc.substr(0, 32) + "...";
-            render_text(renderer, font_badge, short_desc, CTP_TEXT, card1_x + 82, card1_y + 94, false);
-            render_text(renderer, font_badge, "Estado:", CTP_SUBTEXT0, card1_x + 18, card1_y + 120, false);
-            SDL_Color stat_col = dac.connected ? CTP_GREEN : CTP_PEACH;
-            render_text(renderer, font_badge, dac.connected ? "● CONECTADO Y ACTIVO" : "● DESCONECTADO (CONSOLA)", stat_col, card1_x + 82, card1_y + 120, false);
-
-            int card2_x = card1_x + card1_w + 12, card2_y = 66, card2_w = card1_w, card2_h = 168;
-            draw_rounded_rect(renderer, {card2_x, card2_y, card2_w, card2_h}, 10, CTP_MANTLE, true);
-            draw_circle_filled(renderer, card2_x + 22, card2_y + 20, 5, stat_col);
-            render_text(renderer, font_album, "ESTADO DE REPRODUCCIÓN", stat_col, card2_x + 36, card2_y + 12, false);
-            render_text(renderer, font_badge, "Fuente:", CTP_SUBTEXT0, card2_x + 18, card2_y + 42, false);
-            render_text(renderer, font_badge, dac.active_source, CTP_TEXT, card2_x + 82, card2_y + 42, false);
-            render_text(renderer, font_badge, "Formato:", CTP_SUBTEXT0, card2_x + 18, card2_y + 68, false);
-            render_text(renderer, font_badge, dac.current_format, CTP_LAVENDER, card2_x + 82, card2_y + 68, false);
-            render_text(renderer, font_badge, "Kernel:", CTP_SUBTEXT0, card2_x + 18, card2_y + 94, false);
-            render_text(renderer, font_badge, dac.playback_status, CTP_TEXT, card2_x + 82, card2_y + 94, false);
-            render_text(renderer, font_badge, "Ruta:", CTP_SUBTEXT0, card2_x + 18, card2_y + 120, false);
-            render_text(renderer, font_badge, "Direct ALSA HW (Bit-Perfect)", CTP_SUBTEXT0, card2_x + 82, card2_y + 120, false);
-
-            int card3_x = 16, card3_y = 246, card3_w = screen_w - 32, card3_h = 178;
-            draw_rounded_rect(renderer, {card3_x, card3_y, card3_w, card3_h}, 10, CTP_MANTLE, true);
-            render_text(renderer, font_album, "ESPECIFICACIONES DE HARDWARE Y FORMATOS", CTP_BLUE, card3_x + 20, card3_y + 14, false);
-            render_text(renderer, font_badge, "Resolución / Formatos:", CTP_SUBTEXT0, card3_x + 20, card3_y + 44, false);
-            render_text(renderer, font_badge, dac.max_format, CTP_TEXT, card3_x + 200, card3_y + 44, false);
-            render_text(renderer, font_badge, "Frecuencias Muestreo:", CTP_SUBTEXT0, card3_x + 20, card3_y + 72, false);
-            render_text(renderer, font_badge, dac.rates_summary, CTP_TEXT, card3_x + 200, card3_y + 72, false);
-            render_text(renderer, font_badge, "Motor de Reproducción:", CTP_SUBTEXT0, card3_x + 20, card3_y + 100, false);
-            render_text(renderer, font_badge, "Motor C CDDA (Buffer ~17.6MB / 100s RAM)", CTP_TEXT, card3_x + 200, card3_y + 100, false);
-            render_text(renderer, font_badge, "Sincronización Reloj:", CTP_SUBTEXT0, card3_x + 20, card3_y + 128, false);
-            render_text(renderer, font_badge, "USB Asíncrono 125µs / Hardware Clock", CTP_TEXT, card3_x + 200, card3_y + 128, false);
-
-            render_text(renderer, font_badge, "Desliza ← para VOLUMEN L/R | Desliza → para REPRODUCTOR", CTP_OVERLAY0, center_x, screen_h - 24, true);
+            draw_dac(renderer, ui_fonts, cached_dac, now);
 
             SDL_RenderSetViewport(renderer, nullptr);
             SDL_RenderPresent(renderer);
-            Uint32 target = screen_sliding ? 33 : 100;
+            bool ui_anim = screen_sliding || color_animating || (now < g_pressed_until);
+            Uint32 target = ui_anim ? 33 : 100;
             Uint32 ft = SDL_GetTicks() - now;
             if (ft < target) SDL_Delay(target - ft);
             continue;
@@ -2653,171 +3383,14 @@ int main(int argc, char* argv[]) {
         // SCREEN 3: CHANNEL VOLUME & BIT-PERFECT BALANCE (SCREEN_VOLUME)
         // =========================================================================
         if (g_current_screen == SCREEN_VOLUME) {
-            SDL_Rect vol_top = {0, 0, screen_w, 54};
-            set_color(renderer, CTP_MANTLE);
-            SDL_RenderFillRect(renderer, &vol_top);
-            set_color(renderer, CTP_SURFACE0);
-            SDL_RenderDrawLine(renderer, 0, 54, screen_w, 54);
-
-            draw_rounded_rect(renderer, {16, 9, 148, 36}, 8, CTP_SURFACE0, true);
-            draw_icon_prev(renderer, 30, 27, 14, CTP_LAVENDER);
-            render_text(renderer, font_badge, "INFO DAC", CTP_LAVENDER, 52, 19, false);
-
-            draw_icon_speaker(renderer, center_x - 155, 20, 20, CTP_BLUE);
-            render_text(renderer, font_header, "VOLUMEN DE CANALES (L / R)", CTP_TEXT, center_x, 12, true);
-
-            draw_circle_outline(renderer, center_x - 18, 38, 4, CTP_OVERLAY0);
-            draw_circle_outline(renderer, center_x, 38, 4, CTP_OVERLAY0);
-            draw_circle_filled(renderer, center_x + 18, 38, 4, CTP_LAVENDER);
-
-            draw_rounded_rect(renderer, {screen_w - 170, 9, 154, 36}, 8, CTP_SURFACE0, true);
-            render_text(renderer, font_badge, "REPRODUCTOR", CTP_LAVENDER, screen_w - 156, 19, false);
-            draw_icon_next(renderer, screen_w - 30, 27, 14, CTP_LAVENDER);
-
-            int vl = state_snap.vol_l;
-            int vr = state_snap.vol_r;
-            bool ml = state_snap.mute_l;
-            bool mr = state_snap.mute_r;
-            bool is_bp = (vl >= 100 && vr >= 100 && !ml && !mr);
-
-            int l_bar_x = 155, r_bar_x = 555, bar_y = 125, bar_w = 90, bar_h = 220;
-            int mb_w = 120, mb_h = 44;
-
-            // Canal L
-            render_text(renderer, font_header, "CANAL L", CTP_BLUE, l_bar_x + bar_w / 2, 68, true);
-            if (ml) render_text(renderer, font_header, "MUTE", CTP_RED, l_bar_x + bar_w / 2, 94, true);
-            else if (vl >= 100) render_text(renderer, font_header, "100%", CTP_GREEN, l_bar_x + bar_w / 2, 94, true);
-            else render_text(renderer, font_header, std::to_string(vl) + "%", CTP_TEXT, l_bar_x + bar_w / 2, 94, true);
-
-            SDL_Rect l_bg = {l_bar_x, bar_y, bar_w, bar_h};
-            draw_rounded_rect(renderer, l_bg, 12, CTP_SURFACE0, true);
-            draw_rounded_rect(renderer, l_bg, 12, CTP_SURFACE2, false);
-            if (vl > 0 && !ml) {
-                int fill_h = std::min(bar_h - 8, (int)((vl / 100.0) * (bar_h - 8)));
-                draw_rounded_rect(renderer, {l_bar_x + 4, bar_y + bar_h - 4 - fill_h, bar_w - 8, fill_h}, 8,
-                                  (vl >= 100) ? CTP_GREEN : CTP_BLUE, true);
-            } else if (ml) {
-                set_color(renderer, CTP_RED);
-                SDL_RenderDrawLine(renderer, l_bar_x + 10, bar_y + 10, l_bar_x + bar_w - 10, bar_y + bar_h - 10);
-                SDL_RenderDrawLine(renderer, l_bar_x + 10, bar_y + bar_h - 10, l_bar_x + bar_w - 10, bar_y + 10);
-            }
-            set_color(renderer, CTP_SURFACE2);
-            SDL_RenderDrawLine(renderer, l_bar_x - 12, bar_y + 4, l_bar_x - 4, bar_y + 4);
-            render_text(renderer, font_mono, "0dB", CTP_SUBTEXT0, l_bar_x - 38, bar_y - 2, false);
-            SDL_RenderDrawLine(renderer, l_bar_x - 8, bar_y + bar_h / 2, l_bar_x - 4, bar_y + bar_h / 2);
-            render_text(renderer, font_mono, "-6", CTP_OVERLAY0, l_bar_x - 26, bar_y + bar_h / 2 - 8, false);
-            SDL_RenderDrawLine(renderer, l_bar_x - 12, bar_y + bar_h - 4, l_bar_x - 4, bar_y + bar_h - 4);
-            render_text(renderer, font_mono, "-∞", CTP_SUBTEXT0, l_bar_x - 26, bar_y + bar_h - 12, false);
-
-            SDL_Rect l_mute_btn = {l_bar_x - (mb_w - bar_w) / 2, bar_y + bar_h + 18, mb_w, mb_h};
-            draw_rounded_rect(renderer, l_mute_btn, 8, ml ? CTP_RED : CTP_SURFACE0, true);
-            draw_rounded_rect(renderer, l_mute_btn, 8, ml ? CTP_RED : CTP_SURFACE2, false);
-            if (ml) {
-                draw_icon_speaker_mute(renderer, l_mute_btn.x + 24, l_mute_btn.y + 22, 16, CTP_CRUST);
-                render_text(renderer, font_badge, "MUTED L", CTP_CRUST, l_mute_btn.x + 44, l_mute_btn.y + 14, false);
-            } else {
-                draw_icon_speaker(renderer, l_mute_btn.x + 22, l_mute_btn.y + 22, 16, CTP_LAVENDER);
-                render_text(renderer, font_badge, "MUTE L", CTP_TEXT, l_mute_btn.x + 44, l_mute_btn.y + 14, false);
-            }
-
-            // Canal R
-            render_text(renderer, font_header, "CANAL R", CTP_BLUE, r_bar_x + bar_w / 2, 68, true);
-            if (mr) render_text(renderer, font_header, "MUTE", CTP_RED, r_bar_x + bar_w / 2, 94, true);
-            else if (vr >= 100) render_text(renderer, font_header, "100%", CTP_GREEN, r_bar_x + bar_w / 2, 94, true);
-            else render_text(renderer, font_header, std::to_string(vr) + "%", CTP_TEXT, r_bar_x + bar_w / 2, 94, true);
-
-            SDL_Rect r_bg = {r_bar_x, bar_y, bar_w, bar_h};
-            draw_rounded_rect(renderer, r_bg, 12, CTP_SURFACE0, true);
-            draw_rounded_rect(renderer, r_bg, 12, CTP_SURFACE2, false);
-            if (vr > 0 && !mr) {
-                int fill_h = std::min(bar_h - 8, (int)((vr / 100.0) * (bar_h - 8)));
-                draw_rounded_rect(renderer, {r_bar_x + 4, bar_y + bar_h - 4 - fill_h, bar_w - 8, fill_h}, 8,
-                                  (vr >= 100) ? CTP_GREEN : CTP_BLUE, true);
-            } else if (mr) {
-                set_color(renderer, CTP_RED);
-                SDL_RenderDrawLine(renderer, r_bar_x + 10, bar_y + 10, r_bar_x + bar_w - 10, bar_y + bar_h - 10);
-                SDL_RenderDrawLine(renderer, r_bar_x + 10, bar_y + bar_h - 10, r_bar_x + bar_w - 10, bar_y + 10);
-            }
-            set_color(renderer, CTP_SURFACE2);
-            SDL_RenderDrawLine(renderer, r_bar_x + bar_w + 4, bar_y + 4, r_bar_x + bar_w + 12, bar_y + 4);
-            render_text(renderer, font_mono, "0dB", CTP_SUBTEXT0, r_bar_x + bar_w + 16, bar_y - 2, false);
-            SDL_RenderDrawLine(renderer, r_bar_x + bar_w + 4, bar_y + bar_h / 2, r_bar_x + bar_w + 8, bar_y + bar_h / 2);
-            render_text(renderer, font_mono, "-6", CTP_OVERLAY0, r_bar_x + bar_w + 12, bar_y + bar_h / 2 - 8, false);
-            SDL_RenderDrawLine(renderer, r_bar_x + bar_w + 4, bar_y + bar_h - 4, r_bar_x + bar_w + 12, bar_y + bar_h - 4);
-            render_text(renderer, font_mono, "-∞", CTP_SUBTEXT0, r_bar_x + bar_w + 16, bar_y + bar_h - 12, false);
-
-            SDL_Rect r_mute_btn = {r_bar_x - (mb_w - bar_w) / 2, bar_y + bar_h + 18, mb_w, mb_h};
-            draw_rounded_rect(renderer, r_mute_btn, 8, mr ? CTP_RED : CTP_SURFACE0, true);
-            draw_rounded_rect(renderer, r_mute_btn, 8, mr ? CTP_RED : CTP_SURFACE2, false);
-            if (mr) {
-                draw_icon_speaker_mute(renderer, r_mute_btn.x + 24, r_mute_btn.y + 22, 16, CTP_CRUST);
-                render_text(renderer, font_badge, "MUTED R", CTP_CRUST, r_mute_btn.x + 44, r_mute_btn.y + 14, false);
-            } else {
-                draw_icon_speaker(renderer, r_mute_btn.x + 22, r_mute_btn.y + 22, 16, CTP_LAVENDER);
-                render_text(renderer, font_badge, "MUTE R", CTP_TEXT, r_mute_btn.x + 44, r_mute_btn.y + 14, false);
-            }
-
-            // Central column
-            int cc_w = 230, cc_x = center_x - cc_w / 2;
-            draw_rounded_rect(renderer, {cc_x, 68, cc_w, 82}, 10, CTP_MANTLE, true);
-            draw_rounded_rect(renderer, {cc_x, 68, cc_w, 82}, 10, is_bp ? CTP_GREEN : CTP_SURFACE1, false);
-            if (is_bp) {
-                draw_circle_filled(renderer, cc_x + 24, 88, 6, CTP_GREEN);
-                render_text(renderer, font_album, "ESTADO: BIT-PERFECT", CTP_GREEN, cc_x + 38, 80, false);
-                render_text(renderer, font_badge, "100% Salida directa ALSA", CTP_TEXT, center_x, 106, true);
-                render_text(renderer, font_badge, "Señal exacta sin alteración", CTP_SUBTEXT0, center_x, 126, true);
-            } else {
-                SDL_Color stat_col = (ml || mr) ? CTP_RED : CTP_PEACH;
-                draw_circle_filled(renderer, cc_x + 24, 88, 6, stat_col);
-                render_text(renderer, font_album, (ml || mr) ? "CANAL SILENCIADO" : "ATENUACIÓN ACTIVA", stat_col, cc_x + 38, 80, false);
-                render_text(renderer, font_badge, (ml || mr) ? "Salida modificada (Mute)" : "Atenuación digital en C", CTP_TEXT, center_x, 106, true);
-                render_text(renderer, font_badge, "Pulsa Reestablecer p/ Bit-Perfect", CTP_SUBTEXT0, center_x, 126, true);
-            }
-
-            draw_rounded_rect(renderer, {cc_x, 158, cc_w, 62}, 10, CTP_MANTLE, true);
-            draw_rounded_rect(renderer, {cc_x, 158, cc_w, 62}, 10, CTP_SURFACE0, false);
-            int bal_track_y = 178;
-            set_color(renderer, CTP_SURFACE1);
-            SDL_RenderDrawLine(renderer, center_x - 70, bal_track_y, center_x + 70, bal_track_y);
-            SDL_RenderDrawLine(renderer, center_x - 70, bal_track_y + 1, center_x + 70, bal_track_y + 1);
-            set_color(renderer, CTP_SURFACE2);
-            SDL_RenderDrawLine(renderer, center_x, bal_track_y - 4, center_x, bal_track_y + 4);
-            int diff = vr - vl;
-            if (ml && !mr) diff = 100;
-            else if (mr && !ml) diff = -100;
-            else if (ml && mr) diff = 0;
-            draw_circle_filled(renderer, center_x + (int)(diff * 0.65), bal_track_y, 5, is_bp ? CTP_GREEN : CTP_LAVENDER);
-            if (diff == 0) render_text(renderer, font_badge, "BALANCE: CENTRO (0 dB)", CTP_SUBTEXT0, center_x, 196, true);
-            else if (diff < 0) render_text(renderer, font_badge, "BALANCE: IZQUIERDA", CTP_PEACH, center_x, 196, true);
-            else render_text(renderer, font_badge, "BALANCE: DERECHA", CTP_PEACH, center_x, 196, true);
-
-            draw_rounded_rect(renderer, {cc_x, 230, cc_w, 56}, 10, CTP_SURFACE0, true);
-            draw_rounded_rect(renderer, {cc_x, 230, cc_w, 56}, 10, is_bp ? CTP_GREEN : CTP_LAVENDER, false);
-            draw_icon_reset(renderer, cc_x + 28, 258, 20, is_bp ? CTP_GREEN : CTP_LAVENDER);
-            render_text(renderer, font_album, "REESTABLECER 100%", is_bp ? CTP_GREEN : CTP_LAVENDER, cc_x + 48, 240, false);
-            render_text(renderer, font_badge, "Ambos al 100% (Bit-Perfect)", CTP_SUBTEXT0, cc_x + 48, 262, false);
-
-            bool all_m = (ml && mr);
-            draw_rounded_rect(renderer, {cc_x, 296, cc_w, 46}, 10, all_m ? CTP_RED : CTP_SURFACE0, true);
-            draw_rounded_rect(renderer, {cc_x, 296, cc_w, 46}, 10, CTP_SURFACE2, false);
-            if (all_m) {
-                draw_icon_speaker(renderer, cc_x + 28, 319, 16, CTP_CRUST);
-                render_text(renderer, font_album, "ACTIVAR AMBOS", CTP_CRUST, center_x, 310, true);
-            } else {
-                draw_icon_speaker_mute(renderer, cc_x + 28, 319, 16, CTP_PEACH);
-                render_text(renderer, font_album, "SILENCIAR AMBOS", CTP_PEACH, center_x, 310, true);
-            }
-
-            draw_rounded_rect(renderer, {cc_x, 352, cc_w, 46}, 10, CTP_SURFACE0, true);
-            draw_rounded_rect(renderer, {cc_x, 352, cc_w, 46}, 10, CTP_SURFACE1, false);
-            draw_icon_prev(renderer, cc_x + 28, 375, 14, CTP_LAVENDER);
-            render_text(renderer, font_badge, "IR AL REPRODUCTOR", CTP_LAVENDER, center_x, 366, true);
-
-            render_text(renderer, font_badge, "Desliza → para INFO DAC | Toca o arrastra barras para regular volumen", CTP_OVERLAY0, center_x, screen_h - 24, true);
+            draw_volume(renderer, ui_fonts, state_snap.vol_l, state_snap.vol_r,
+                        state_snap.mute_l, state_snap.mute_r, now);
 
             SDL_RenderSetViewport(renderer, nullptr);
             SDL_RenderPresent(renderer);
-            Uint32 target = (g_dragging_vol_l || g_dragging_vol_r || screen_sliding) ? 33 : 100;
+            bool ui_anim = screen_sliding || color_animating || (now < g_pressed_until) ||
+                           g_dragging_vol_l || g_dragging_vol_r;
+            Uint32 target = ui_anim ? 33 : 100;
             Uint32 ft = SDL_GetTicks() - now;
             if (ft < target) SDL_Delay(target - ft);
             continue;
@@ -2843,11 +3416,14 @@ int main(int argc, char* argv[]) {
             float left = (1.0f - t) * (1.0f - t);
             bool side = (view == V_CD_LYRICS || view == V_BT_LYRICS);
             bool up = (view == V_BT || view == V_PC || view == V_LOADING);
-            SDL_Rect vp{screen_ox + (side ? (int)(48 * left) : 0), up ? (int)(32 * left) : 0, 800, 480};
+            SDL_Rect vp{screen_ox + (side ? (int)(48 * left) : 0), screen_oy + (up ? (int)(32 * left) : 0), 800, 480};
             fill(renderer, 0, 0, 800, 480, UI_PAPER);
             SDL_RenderSetViewport(renderer, &vp);
             g_hits.clear();
-            draw_player(renderer, ui_fonts, p, view, p.bluetooth_active ? cover_tex : cd_tex,
+            SDL_Texture* active_cover = p.bluetooth_active
+                ? (cover_tex ? cover_tex : (remote_matches_mode ? cd_tex : nullptr))
+                : (remote_matches_mode ? cd_tex : nullptr);
+            draw_player(renderer, ui_fonts, p, view, active_cover,
                         loading_disc_tex, display_elapsed, now, dt);
             SDL_RenderSetViewport(renderer, nullptr);
 
@@ -2860,14 +3436,22 @@ int main(int argc, char* argv[]) {
 
         SDL_RenderPresent(renderer);
 
-        // Pi 3B tuned frame pacing: 30 FPS karaoke/transitions/loading/color lerp, 20 FPS playing, 10 FPS idle
+        // Pi 3B tuned frame pacing: gentler cadence while Bluetooth audio is active to protect PL011 UART
         Uint32 frame_time = SDL_GetTicks() - now;
         bool in_lyrics_playing = is_playing && (view == V_CD_LYRICS || view == V_BT_LYRICS);
-        bool animating = (now - view_since < 350) || screen_sliding || color_animating ||
-                         (std::fabs(g_lyric_scroll_px) > 0.5f) ||
-                         (view == V_LOADING) || in_lyrics_playing || (now < g_pressed_until);
-        bool active_eq = is_playing || (view == V_PC);
-        Uint32 target_time = animating ? 33 : (active_eq ? 50 : 100);
+        Uint32 target_time = 100;
+        if (state_snap.bluetooth_active) {
+            bool bt_fast = (now - view_since < 350) || screen_sliding || color_animating ||
+                           (std::fabs(g_lyric_scroll_px) > 0.5f) || (now < g_pressed_until) ||
+                           (in_lyrics_playing && g_lyrics_cache.word_synced);
+            target_time = bt_fast ? 40 : (in_lyrics_playing ? 66 : 100);
+        } else {
+            bool animating = (now - view_since < 350) || screen_sliding || color_animating ||
+                             (std::fabs(g_lyric_scroll_px) > 0.5f) ||
+                             (view == V_LOADING) || in_lyrics_playing || (now < g_pressed_until);
+            bool active_eq = is_playing || (view == V_PC);
+            target_time = animating ? 33 : (active_eq ? 50 : 100);
+        }
         if (frame_time < target_time) {
             SDL_Delay(target_time - frame_time);
         }
@@ -2875,7 +3459,9 @@ int main(int argc, char* argv[]) {
 
     g_running = false;
     g_queue_cv.notify_all();
+    g_cover_req_cv.notify_all();
     if (net_thread.joinable()) net_thread.join();
+    if (cover_thread.joinable()) cover_thread.join();
 
     clear_text_cache();
     if (g_grad_tex) SDL_DestroyTexture(g_grad_tex);
@@ -2883,15 +3469,10 @@ int main(int argc, char* argv[]) {
     if (cd_tex) SDL_DestroyTexture(cd_tex);
     if (cover_tex) SDL_DestroyTexture(cover_tex);
 
-    auto close_font_pair = [](FontPair& fp) {
-        if (fp.main) { TTF_CloseFont(fp.main); fp.main = nullptr; }
-        if (fp.cjk) { TTF_CloseFont(fp.cjk); fp.cjk = nullptr; }
-    };
     close_font_pair(font_title);
     close_font_pair(font_header);
     close_font_pair(font_album);
-    close_font_pair(font_badge);
-    close_font_pair(font_mono);
+    close_font_pair(font_small);
     close_font_pair(font_big);
 
     TTF_Quit();

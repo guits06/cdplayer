@@ -74,10 +74,6 @@ fn val_to_bool(val: &zbus::zvariant::OwnedValue) -> bool {
     value_as_bool(&**val).unwrap_or(false)
 }
 
-fn val_to_u32(val: &zbus::zvariant::OwnedValue) -> u32 {
-    value_as_u32(&**val).unwrap_or(0)
-}
-
 fn val_to_str_vec(val: &zbus::zvariant::OwnedValue) -> Vec<String> {
     value_as_str_vec(&**val)
 }
@@ -244,6 +240,9 @@ impl BluetoothController {
             s.bluetooth_active = true;
             s.state = "bluetooth".to_string();
             s.bt_mode = "music".to_string();
+            s.bt_cover_url.clear();
+            s.bt_elapsed = 0.0;
+            s.bt_clock.reset(Instant::now());
             s.error_message.clear();
         }
 
@@ -296,8 +295,9 @@ impl BluetoothController {
             s.bt_status = "stopped".to_string();
             s.bt_duration = 0.0;
             s.bt_elapsed = 0.0;
+            s.bt_clock.reset(Instant::now());
             if active {
-                s.cover_url.clear();
+                s.bt_cover_url.clear();
             }
             if s.state == "bluetooth" {
                 s.state = "idle".to_string();
@@ -763,9 +763,13 @@ async fn monitor_loop(
     let mut was_connected = false;
     let mut last_art_url = String::new();
     let mut last_lyrics_track = (String::new(), String::new());
+    let mut last_cover_track: (String, String, String) =
+        (String::new(), String::new(), String::new());
     let mut dbus_conn: Option<zbus::Connection> = None;
     let mut last_respawn_time: Option<Instant> = None;
     let mut last_bluealsa_owner: Option<String> = None;
+    let mut connected_without_a2dp_since: Option<Instant> = None;
+    let mut last_a2dp_heal: Option<Instant> = None;
 
     loop {
         tokio::time::sleep(Duration::from_millis(1000)).await;
@@ -916,6 +920,51 @@ async fn monitor_loop(
                 set_adapter_properties(conn, true, true).await;
             }
 
+            let has_a2dp_transport = dev_path_found
+                .as_deref()
+                .map(|dp| {
+                    objects.iter().any(|(p, ifaces)| {
+                        p.as_str().starts_with(dp)
+                            && ifaces.contains_key("org.bluez.MediaTransport1")
+                    })
+                })
+                .unwrap_or(false);
+
+            if found_connected_dev && cur_mode == "music" && !has_a2dp_transport {
+                let since = connected_without_a2dp_since.get_or_insert_with(Instant::now);
+                let heal_ready = last_a2dp_heal
+                    .map(|t| t.elapsed() >= Duration::from_secs(15))
+                    .unwrap_or(true);
+                if since.elapsed() >= Duration::from_secs(5) && heal_ready {
+                    if let Some(dp) = dev_path_found.clone() {
+                        last_a2dp_heal = Some(Instant::now());
+                        tracing::warn!(
+                            "[Bluetooth] Conectado sin transporte A2DP; reconectando perfil A2DP..."
+                        );
+                        let conn_heal = conn.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = dbus_call(
+                                &conn_heal,
+                                "org.bluez",
+                                &dp,
+                                "org.bluez.Device1",
+                                "ConnectProfile",
+                                &(AUDIO_SOURCE_UUID,),
+                            )
+                            .await
+                            {
+                                tracing::warn!(
+                                    "[Bluetooth] Reconexión automática A2DP falló: {}",
+                                    e
+                                );
+                            }
+                        });
+                    }
+                }
+            } else {
+                connected_without_a2dp_since = None;
+            }
+
             if found_connected_dev && player_path.is_some() && cur_mode == "music" {
                 let p_str = player_path.unwrap();
                 let props_reply = dbus_call(
@@ -939,7 +988,9 @@ async fn monitor_loop(
                             .unwrap_or_else(|| "stopped".to_string())
                             .to_lowercase();
 
-                        let pos_ms = props.get("Position").map(val_to_u32).unwrap_or(0);
+                        let raw_pos_ms = props
+                            .get("Position")
+                            .and_then(|v| value_as_u32(&**v));
 
                         let mut title = String::new();
                         let mut artist = String::new();
@@ -985,16 +1036,27 @@ async fn monitor_loop(
                         }
 
                         {
+                            let now = Instant::now();
+                            let dur_s = (dur_ms as f64) / 1000.0;
                             let mut s = state_ref.write().await;
-                            s.bt_status = status;
+                            s.bt_status = status.clone();
                             s.bt_title = title.clone();
                             s.bt_artist = artist.clone();
                             s.bt_album = album.clone();
-                            s.bt_duration = (dur_ms as f64) / 1000.0;
-                            s.bt_elapsed = (pos_ms as f64) / 1000.0;
+                            s.bt_duration = dur_s;
+                            s.bt_clock.update(
+                                now,
+                                (artist.clone(), title.clone(), album.clone()),
+                                &status,
+                                dur_s,
+                                raw_pos_ms,
+                            );
+                            s.bt_elapsed = s.bt_clock.current_elapsed(now);
                         }
 
-                        if !title.is_empty() && (artist != last_lyrics_track.0 || title != last_lyrics_track.1) {
+                        if !title.is_empty()
+                            && (artist != last_lyrics_track.0 || title != last_lyrics_track.1)
+                        {
                             last_lyrics_track = (artist.clone(), title.clone());
                             lyrics
                                 .request_for_track(&artist, &title, &album, (dur_ms as f64) / 1000.0)
@@ -1003,13 +1065,60 @@ async fn monitor_loop(
 
                         if !art_url.is_empty() && art_url != last_art_url {
                             last_art_url = art_url.clone();
+                            last_cover_track = (artist.clone(), title.clone(), album.clone());
                             process_cover_art(&art_url, state_ref.clone()).await;
+                        } else if !title.is_empty()
+                            && (artist.clone(), title.clone(), album.clone()) != last_cover_track
+                        {
+                            let prev_album = last_cover_track.2.clone();
+                            last_cover_track = (artist.clone(), title.clone(), album.clone());
+                            if art_url.is_empty() {
+                                last_art_url.clear();
+                                let _ = std::fs::remove_file("/tmp/current_cover.bmp");
+                                if album.is_empty() || album != prev_album {
+                                    let mut s = state_ref.write().await;
+                                    s.bt_cover_url.clear();
+                                }
+                                let sr = state_ref.clone();
+                                let artist_c = artist.clone();
+                                let album_c = album.clone();
+                                let title_c = title.clone();
+                                tokio::spawn(async move {
+                                    // Stagger BT cover lookup behind lyrics fetch to avoid USB-Ethernet bursts on Pi 3B
+                                    tokio::time::sleep(Duration::from_millis(450)).await;
+                                    let resolved =
+                                        crate::musicbrainz::resolve_cover_art_url_sized(
+                                            &artist_c,
+                                            &album_c,
+                                            &title_c,
+                                            "",
+                                            true,
+                                        )
+                                        .await;
+                                    if !resolved.is_empty() {
+                                        let mut s = sr.write().await;
+                                        if s.bluetooth_active
+                                            && s.bt_artist == artist_c
+                                            && s.bt_title == title_c
+                                        {
+                                            s.bt_cover_url = resolved.clone();
+                                            tracing::info!(
+                                                "[Cover] Portada Bluetooth resuelta: {} - {} -> {}",
+                                                artist_c,
+                                                title_c,
+                                                resolved
+                                            );
+                                        }
+                                    }
+                                });
+                            }
                         }
                     }
                 }
             } else if !found_connected_dev {
                 last_art_url.clear();
                 last_lyrics_track = (String::new(), String::new());
+                last_cover_track = (String::new(), String::new(), String::new());
                 let clear_cover = cur_mode != "off" || was_connected;
                 if clear_cover {
                     let _ = std::fs::remove_file("/tmp/current_cover.bmp");
@@ -1023,13 +1132,16 @@ async fn monitor_loop(
                 s.bt_album.clear();
                 s.bt_duration = 0.0;
                 s.bt_elapsed = 0.0;
+                s.bt_clock.reset(Instant::now());
                 if clear_cover {
-                    s.cover_url.clear();
+                    s.bt_cover_url.clear();
                 }
             } else {
                 last_lyrics_track = (String::new(), String::new());
+                last_cover_track = (String::new(), String::new(), String::new());
                 let mut s = state_ref.write().await;
                 s.bt_status = "stopped".to_string();
+                s.bt_clock.set_stopped(Instant::now());
             }
 
             was_connected = found_connected_dev;
@@ -1152,7 +1264,7 @@ async fn process_cover_art(art_url: &str, state_ref: Arc<RwLock<PlayerState>>) {
         .await;
 
         let mut s = state_ref.write().await;
-        s.cover_url = art_url.to_string();
+        s.bt_cover_url = art_url.to_string();
     }
 }
 

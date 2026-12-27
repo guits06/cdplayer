@@ -13,6 +13,7 @@ Host de producción: `root@192.168.0.212` (Raspberry Pi 3 Model B Rev 1.2, Debia
 | `/etc/udev/rules.d/59-cdplayer-no-blkid.rules` | Evita que `blkid` golpee Enhanced CDs | No borrar |
 | `/usr/local/bin/bt-codec-switch.sh` | Cambio de códec BlueALSA o rollback a `4.3.1` | — |
 | `/usr/local/bin/bt-bench-monitor.sh` | Benchmark Bluetooth sin E/S de disco | — |
+| `/srv/data500gb/` | Montaje NFSv4.2 (`192.168.0.21:/srv/data500gb`, `automount`, `nofail,soft,timeo=30,retrans=2,noatime`) | Datos remotos (no borrar) |
 
 ## Servicios `systemd` y Afinidad de CPU
 

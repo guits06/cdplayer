@@ -2,7 +2,7 @@ use crate::bluetooth::BluetoothController;
 use crate::cdda_ffi::{self, c_char_to_string, CDDiscInfoC};
 use crate::hardware::{check_cd_inserted, get_cd_device, set_drive_speed};
 use crate::lyrics::LyricsManager;
-use crate::musicbrainz::query_musicbrainz;
+use crate::musicbrainz::{query_musicbrainz, resolve_cover_art_url};
 use crate::playback::start_playback_unsafe;
 use crate::state::{PlayerState, TrackInfo};
 use std::collections::HashMap;
@@ -44,7 +44,7 @@ pub async fn auto_enrich_musicbrainz(
         return;
     }
 
-    let meta_opt = {
+    let (meta_opt, cover_lookup_opt) = {
         let mut s = state_ref.write().await;
         if s.toc_leadout != expected_leadout || s.tracks.is_empty() {
             return;
@@ -62,11 +62,6 @@ pub async fn auto_enrich_musicbrainz(
             best.artist.clone()
         } else {
             s.album_artist.clone()
-        };
-        s.cover_url = if !best.cover_url.is_empty() {
-            best.cover_url.clone()
-        } else {
-            s.cover_url.clone()
         };
 
         let mb_tracks: HashMap<i32, &crate::musicbrainz::MbTrackInfo> =
@@ -95,15 +90,96 @@ pub async fn auto_enrich_musicbrainz(
             best.duration_diff
         );
 
-        if matches!(s.state.as_str(), "playing" | "paused" | "starting" | "idle") {
+        let first_track_title = s
+            .tracks
+            .first()
+            .map(|t| t.title.clone())
+            .unwrap_or_default();
+        let cover_lookup = (
+            s.album_artist.clone(),
+            s.album_title.clone(),
+            first_track_title,
+            best.cover_url.clone(),
+        );
+
+        let lyrics_meta = if matches!(s.state.as_str(), "playing" | "paused" | "starting" | "idle") {
             Some(s.current_track_lyrics_meta())
         } else {
             None
-        }
+        };
+        (lyrics_meta, Some(cover_lookup))
     };
 
     if let (Some(ref ly), Some(meta)) = (lyrics, meta_opt) {
         ly.request_for_track(&meta.0, &meta.1, &meta.2, meta.3).await;
+    }
+
+    if let Some((best_artist, best_title, first_track_title, best_caa_url)) = cover_lookup_opt {
+        let resolved_cover =
+            resolve_cover_art_url(&best_artist, &best_title, &first_track_title, &best_caa_url)
+                .await;
+        if !resolved_cover.is_empty() {
+            let mut s = state_ref.write().await;
+            if s.toc_leadout == expected_leadout && !s.tracks.is_empty() {
+                s.cover_url = resolved_cover.clone();
+                tracing::info!(
+                    "[Cover] Portada CD resuelta: {} - {} -> {}",
+                    best_artist,
+                    best_title,
+                    resolved_cover
+                );
+            }
+        }
+    }
+}
+
+pub async fn enrich_cd_cover_only(expected_leadout: i32, state_ref: Arc<RwLock<PlayerState>>) {
+    let (album_artist, album_title, first_track_title, offsets, actual_durations) = {
+        let s = state_ref.read().await;
+        if s.toc_leadout != expected_leadout || s.tracks.is_empty() || !s.cover_url.is_empty() {
+            return;
+        }
+        let mut actual = HashMap::new();
+        for t in &s.tracks {
+            actual.insert(t.track, t.duration);
+        }
+        let first_tr = s
+            .tracks
+            .first()
+            .map(|t| t.title.clone())
+            .unwrap_or_default();
+        (
+            s.album_artist.clone(),
+            s.album_title.clone(),
+            first_tr,
+            s.toc_offsets.clone(),
+            actual,
+        )
+    };
+
+    let mut resolved =
+        resolve_cover_art_url(&album_artist, &album_title, &first_track_title, "").await;
+
+    if resolved.is_empty() && !offsets.is_empty() {
+        let res = query_musicbrainz(&offsets, expected_leadout, &actual_durations).await;
+        if let Some(best) = res.releases.first() {
+            if !best.cover_url.is_empty() {
+                resolved = best.cover_url.clone();
+            }
+        }
+    }
+
+    if !resolved.is_empty() {
+        let mut s = state_ref.write().await;
+        if s.toc_leadout == expected_leadout && !s.tracks.is_empty() && s.cover_url.is_empty() {
+            s.cover_url = resolved.clone();
+            tracing::info!(
+                "[Cover] Portada CD (CD-TEXT) resuelta: {} - {} -> {}",
+                album_artist,
+                album_title,
+                resolved
+            );
+        }
     }
 }
 
@@ -302,8 +378,12 @@ pub fn get_track_list(
                 s.cover_url.clear();
             }
 
-            if has_tracks && no_title && leadout_capture > 0 {
-                auto_enrich_musicbrainz(leadout_capture, sr_clone, lyrics).await;
+            if has_tracks && leadout_capture > 0 {
+                if no_title {
+                    auto_enrich_musicbrainz(leadout_capture, sr_clone, lyrics).await;
+                } else {
+                    enrich_cd_cover_only(leadout_capture, sr_clone).await;
+                }
             }
         });
     }
@@ -429,6 +509,11 @@ pub fn spawn_cd_insertion_monitor(
                         let ly = lyrics.clone();
                         tokio::spawn(async move {
                             auto_enrich_musicbrainz(leadout_copy, sr, Some(ly)).await;
+                        });
+                    } else if leadout_copy > 0 {
+                        let sr = state_ref.clone();
+                        tokio::spawn(async move {
+                            enrich_cd_cover_only(leadout_copy, sr).await;
                         });
                     }
                 } else {

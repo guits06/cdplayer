@@ -38,7 +38,9 @@ Evita que `60-persistent-storage.rules` lance `blkid` sobre discos Enhanced CD (
 ## MusicBrainz y Portadas
 
 - `src/musicbrainz.rs` suma `+150` frames de pre-gap a los offsets y al `leadout_lba`.
-- Si el CD no tiene CD-TEXT, `auto_enrich_musicbrainz()` consulta `https://musicbrainz.org/ws/2/discid/-?toc=...&fmt=json&inc=artist-credits+recordings`, selecciona el lanzamiento con menor `duration_diff` (`<= max(15, num_tracks * 4)`), adjunta portada de `coverartarchive.org/release/{id}/front-250` y dispara la descarga de letra en `src/lyrics.rs`.
+- Si el CD no tiene CD-TEXT, `auto_enrich_musicbrainz()` consulta `https://musicbrainz.org/ws/2/discid/-?toc=...&fmt=json&inc=artist-credits+recordings+release-groups`, selecciona el lanzamiento con menor `duration_diff` (`<= max(15, num_tracks * 4)`), dispara la descarga de letra en `src/lyrics.rs` y resuelve la portada vía `resolve_cover_art_url()`.
+- `resolve_cover_art_url()` evita bloqueos y timeouts de TLS/HTTP/2 en `coverartarchive.org` probando primero CDNs rápidas con verificación por coincidencia (`score_cover_match`): **Deezer Album Search** (`500×500`) -> **Deezer Track Search** (`500×500`) -> **iTunes Search API** (`default` y `country=jp`, escalada a `500×500bb`) -> fallback **Cover Art Archive** (`release` / `release-group`).
+- Los discos con CD-TEXT también obtienen portada en segundo plano mediante `enrich_cd_cover_only()` sin sobrescribir sus títulos locales. En Bluetooth, `src/state.rs` aísla `bt_cover_url` respecto a `cover_url` del CD (mismo campo JSON `cover_url` en `PlayerStateSnapshot`) para conservar la portada del disco y resolver automáticamente carátulas de YouTube Music cuando AVRCP no envía `ArtUrl`.
 
 ## Verificación Rápida
 

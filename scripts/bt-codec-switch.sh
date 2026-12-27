@@ -63,23 +63,23 @@ mode="${1:-}"
 case "$mode" in
     opus)
         [[ -x "$BA5_BIN" ]] || { echo "ERROR: no existe $BA5_BIN" >&2; exit 1; }
-        write_override "$BA5_BIN -S --keep-alive=5 --io-rt-priority=50 -p a2dp-sink -p hfp-hf -c -AAC -c -aptX -c -aptX-HD -c Opus -c SBC"
+        write_override "$BA5_BIN -S --keep-alive=5 --io-rt-priority=50 -p a2dp-sink -c -AAC -c -aptX -c -aptX-HD -c Opus -c SBC"
         ;;
     opus-aac)
         [[ -x "$BA5_BIN" ]] || { echo "ERROR: no existe $BA5_BIN" >&2; exit 1; }
-        write_override "$BA5_BIN -S --keep-alive=5 --io-rt-priority=50 -p a2dp-sink -p hfp-hf -c -aptX -c -aptX-HD -c Opus -c AAC -c SBC"
+        write_override "$BA5_BIN -S --keep-alive=5 --io-rt-priority=50 -p a2dp-sink -c -aptX -c -aptX-HD -c Opus -c AAC -c SBC"
         ;;
     aac)
         [[ -x "$BA5_BIN" ]] || { echo "ERROR: no existe $BA5_BIN" >&2; exit 1; }
-        write_override "$BA5_BIN -S --keep-alive=5 --io-rt-priority=50 -p a2dp-sink -p hfp-hf -c -Opus -c -aptX -c -aptX-HD -c AAC -c SBC"
+        write_override "$BA5_BIN -S --keep-alive=5 --io-rt-priority=50 -p a2dp-sink -c -Opus -c -aptX -c -aptX-HD -c AAC -c SBC"
         ;;
     aptx44)
         [[ -x "$BA5_BIN" ]] || { echo "ERROR: no existe $BA5_BIN" >&2; exit 1; }
-        write_override "$BA5_BIN -S --keep-alive=5 --io-rt-priority=50 --a2dp-force-audio-cd -p a2dp-sink -p hfp-hf -c -Opus -c -AAC -c -aptX-HD -c aptX -c SBC"
+        write_override "$BA5_BIN -S --keep-alive=5 --io-rt-priority=50 --a2dp-force-audio-cd -p a2dp-sink -c -Opus -c -AAC -c -aptX-HD -c aptX -c SBC"
         ;;
     sbc)
         [[ -x "$BA5_BIN" ]] || { echo "ERROR: no existe $BA5_BIN" >&2; exit 1; }
-        write_override "$BA5_BIN -S --keep-alive=5 --io-rt-priority=50 -p a2dp-sink -p hfp-hf -c -Opus -c -AAC -c -aptX -c -aptX-HD -c SBC"
+        write_override "$BA5_BIN -S --keep-alive=5 --io-rt-priority=50 -p a2dp-sink -c -Opus -c -AAC -c -aptX -c -aptX-HD -c SBC"
         ;;
     rollback-4.3.1)
         [[ -x "$BA4_BIN" ]] || { echo "ERROR: no existe $BA4_BIN" >&2; exit 1; }

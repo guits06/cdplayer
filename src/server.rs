@@ -4,10 +4,10 @@ use crate::hardware::{
     eject_cd_tray, get_audio_interfaces, get_cd_device, refresh_usb_dac, sync_external_volume,
 };
 use crate::lyrics::LyricsManager;
-use crate::musicbrainz::query_musicbrainz;
+use crate::musicbrainz::{query_musicbrainz, resolve_cover_art_url};
 use crate::pc_audio::{start_pc_audio_receiver, stop_pc_audio_receiver};
 use crate::playback::{pause_playback, resume_playback, start_playback_unsafe, stop_playback_unsafe};
-use crate::state::PlayerState;
+use crate::state::{PlayerState, RipStatus};
 use axum::{
     extract::{Request, State},
     http::{header, HeaderValue, StatusCode},
@@ -73,6 +73,8 @@ pub fn create_router(ctx: AppContext) -> Router {
         .route("/api/refresh", post(handle_post_refresh))
         .route("/api/set_buffer", post(handle_post_set_buffer))
         .route("/api/set_release", post(handle_post_set_release))
+        .route("/api/rip/cancel", post(handle_post_rip_cancel))
+        .route("/api/rip/dismiss", post(handle_post_rip_dismiss))
         // OPTIONS fallback for CORS
         .route("/*path", options(handle_options))
         // Fallback for static files
@@ -770,7 +772,7 @@ async fn handle_post_set_release(State(ctx): State<AppContext>, req: Request) ->
         .unwrap_or_default()
         .to_string();
 
-    let meta_opt = {
+    let (meta_opt, cover_resolve_opt) = {
         let mut s = ctx.state.write().await;
         if !new_title.is_empty() {
             s.album_title = new_title;
@@ -779,7 +781,7 @@ async fn handle_post_set_release(State(ctx): State<AppContext>, req: Request) ->
             s.album_artist = new_artist;
         }
         if !new_cover.is_empty() {
-            s.cover_url = new_cover;
+            s.cover_url = new_cover.clone();
         }
 
         if let Some(serde_json::Value::Array(tracks_arr)) = params.get("tracks") {
@@ -820,13 +822,27 @@ async fn handle_post_set_release(State(ctx): State<AppContext>, req: Request) ->
             }
         }
 
-        if !s.tracks.is_empty()
+        let cover_resolve = if !s.album_title.is_empty()
+            && (new_cover.is_empty() || new_cover.contains("coverartarchive.org"))
+        {
+            Some((
+                s.toc_leadout,
+                s.album_artist.clone(),
+                s.album_title.clone(),
+                new_cover.clone(),
+            ))
+        } else {
+            None
+        };
+
+        let lyrics_meta = if !s.tracks.is_empty()
             && matches!(s.state.as_str(), "playing" | "paused" | "starting" | "idle")
         {
             Some(s.current_track_lyrics_meta())
         } else {
             None
-        }
+        };
+        (lyrics_meta, cover_resolve)
     };
 
     if let Some(meta) = meta_opt {
@@ -835,6 +851,46 @@ async fn handle_post_set_release(State(ctx): State<AppContext>, req: Request) ->
             .await;
     }
 
+    if let Some((expected_leadout, album_artist, album_title, fallback_cover)) = cover_resolve_opt {
+        let state_ref = ctx.state.clone();
+        tokio::spawn(async move {
+            let resolved =
+                resolve_cover_art_url(&album_artist, &album_title, "", &fallback_cover).await;
+            if !resolved.is_empty() {
+                let mut s = state_ref.write().await;
+                if s.toc_leadout == expected_leadout {
+                    s.cover_url = resolved.clone();
+                    tracing::info!(
+                        "[Cover] Portada CD (set_release) resuelta: {} - {} -> {}",
+                        album_artist,
+                        album_title,
+                        resolved
+                    );
+                }
+            }
+        });
+    }
+
+    get_snapshot(&ctx).await
+}
+
+async fn handle_post_rip_cancel(State(ctx): State<AppContext>) -> Response {
+    {
+        let mut s = ctx.state.write().await;
+        s.rip.active = false;
+        s.rip.rip_status = "cancelled".to_string();
+        s.rip.rip_stage = "Ripeo cancelado por el usuario".to_string();
+    }
+    get_snapshot(&ctx).await
+}
+
+async fn handle_post_rip_dismiss(State(ctx): State<AppContext>) -> Response {
+    {
+        let mut s = ctx.state.write().await;
+        if !s.rip.active {
+            s.rip = RipStatus::default();
+        }
+    }
     get_snapshot(&ctx).await
 }
 
