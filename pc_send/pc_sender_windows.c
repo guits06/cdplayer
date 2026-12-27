@@ -853,8 +853,8 @@ int main(int argc, char* argv[]) {
         uint64_t last_sess_poll_us = 0;
         char pi_ip[64] = {0};
 
-        size_t preroll_cap = (size_t)((target_rate * 64U) / 1000U);
-        if (preroll_cap < 1024U) preroll_cap = 1024U;
+        size_t preroll_cap = (size_t)((target_rate * 16U) / 1000U);
+        if (preroll_cap < 256U) preroll_cap = 256U;
         float* preroll = (float*)calloc(preroll_cap * 2U, sizeof(float));
         size_t preroll_w = 0, preroll_count = 0;
 
@@ -1057,6 +1057,10 @@ int main(int argc, char* argv[]) {
                     }
                 }
                 preroll_w = preroll_count = 0;
+                {
+                    u_long nb = 1;
+                    (void)ioctlsocket(tcp_sock, FIONBIO, &nb);
+                }
                 st = ST_STREAMING;
                 continue;
             }
@@ -1075,7 +1079,8 @@ int main(int argc, char* argv[]) {
                 uint64_t t_now = now_us();
                 if (t_now - last_ping_us >= 2000000ULL) {
                     last_ping_us = t_now;
-                    if (!tcp_send_all(tcp_sock, "PING\n", 5)) {
+                    int pn = send(tcp_sock, "PING\n", 5, 0);
+                    if (pn == 0 || (pn == SOCKET_ERROR && WSAGetLastError() != WSAEWOULDBLOCK)) {
                         closesocket(udp_sock);
                         closesocket(tcp_sock);
                         udp_sock = tcp_sock = INVALID_SOCKET;

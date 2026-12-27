@@ -135,7 +135,14 @@ async fn spawn_bluealsa_aplay(
     }
 
     match Command::new("bluealsa-aplay")
-        .args(["-D", alsa_dev, "--volume=none", "--profile-a2dp"])
+        .args([
+            "-D",
+            alsa_dev,
+            "--volume=none",
+            "--profile-a2dp",
+            "--pcm-buffer-time=250000",
+            "--pcm-period-time=50000",
+        ])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -616,6 +623,7 @@ async fn auto_connect_and_apply(
         mode
     );
 
+    let mut initial_connected_uuid: Option<&str> = None;
     if !is_connected {
         let init_uuid = if mode == "voip" {
             HFP_AG_UUID
@@ -655,23 +663,27 @@ async fn auto_connect_and_apply(
                     e2
                 );
             }
+        } else {
+            initial_connected_uuid = Some(init_uuid);
         }
     }
 
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     if mode == "voip" {
-        if let Err(e) = dbus_call(
-            &conn,
-            "org.bluez",
-            &path,
-            "org.bluez.Device1",
-            "ConnectProfile",
-            &(HFP_AG_UUID,),
-        )
-        .await
-        {
-            tracing::warn!("[Bluetooth] ConnectProfile(HFP) warning: {}", e);
+        if initial_connected_uuid != Some(HFP_AG_UUID) {
+            if let Err(e) = dbus_call(
+                &conn,
+                "org.bluez",
+                &path,
+                "org.bluez.Device1",
+                "ConnectProfile",
+                &(HFP_AG_UUID,),
+            )
+            .await
+            {
+                tracing::warn!("[Bluetooth] ConnectProfile(HFP) warning: {}", e);
+            }
         }
         if let Err(e) = dbus_call(
             &conn,
@@ -686,55 +698,70 @@ async fn auto_connect_and_apply(
             tracing::debug!("[Bluetooth] DisconnectProfile(A2DP) warning: {}", e);
         }
     } else if mode == "music" {
-        if let Err(e) = dbus_call(
-            &conn,
-            "org.bluez",
-            &path,
-            "org.bluez.Device1",
-            "ConnectProfile",
-            &(AUDIO_SOURCE_UUID,),
-        )
-        .await
-        {
-            tracing::warn!("[Bluetooth] ConnectProfile(A2DP) warning: {}", e);
+        // Avoid duplicate ConnectProfile(A2DP) right after initial connection (prevents br-connection-busy)
+        if initial_connected_uuid != Some(AUDIO_SOURCE_UUID) {
+            if let Err(e) = dbus_call(
+                &conn,
+                "org.bluez",
+                &path,
+                "org.bluez.Device1",
+                "ConnectProfile",
+                &(AUDIO_SOURCE_UUID,),
+            )
+            .await
+            {
+                tracing::warn!("[Bluetooth] ConnectProfile(A2DP) warning: {}", e);
+            }
         }
-        if let Err(e) = dbus_call(
-            &conn,
-            "org.bluez",
-            &path,
-            "org.bluez.Device1",
-            "DisconnectProfile",
-            &(HFP_AG_UUID,),
-        )
-        .await
-        {
-            tracing::debug!("[Bluetooth] DisconnectProfile(HFP) warning: {}", e);
+        // Let A2DP codec negotiation settle before disconnecting HFP
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let still_music = {
+            let s = state_ref.read().await;
+            s.bt_mode == "music"
+        };
+        if still_music {
+            if let Err(e) = dbus_call(
+                &conn,
+                "org.bluez",
+                &path,
+                "org.bluez.Device1",
+                "DisconnectProfile",
+                &(HFP_AG_UUID,),
+            )
+            .await
+            {
+                tracing::debug!("[Bluetooth] DisconnectProfile(HFP) warning: {}", e);
+            }
         }
         trigger_autoplay(state_ref, autoplay_running);
     } else if mode == "both" {
-        if let Err(e) = dbus_call(
-            &conn,
-            "org.bluez",
-            &path,
-            "org.bluez.Device1",
-            "ConnectProfile",
-            &(HFP_AG_UUID,),
-        )
-        .await
-        {
-            tracing::warn!("[Bluetooth] ConnectProfile(HFP) warning: {}", e);
+        if initial_connected_uuid != Some(HFP_AG_UUID) {
+            if let Err(e) = dbus_call(
+                &conn,
+                "org.bluez",
+                &path,
+                "org.bluez.Device1",
+                "ConnectProfile",
+                &(HFP_AG_UUID,),
+            )
+            .await
+            {
+                tracing::warn!("[Bluetooth] ConnectProfile(HFP) warning: {}", e);
+            }
         }
-        if let Err(e) = dbus_call(
-            &conn,
-            "org.bluez",
-            &path,
-            "org.bluez.Device1",
-            "ConnectProfile",
-            &(AUDIO_SOURCE_UUID,),
-        )
-        .await
-        {
-            tracing::warn!("[Bluetooth] ConnectProfile(A2DP) warning: {}", e);
+        if initial_connected_uuid != Some(AUDIO_SOURCE_UUID) {
+            if let Err(e) = dbus_call(
+                &conn,
+                "org.bluez",
+                &path,
+                "org.bluez.Device1",
+                "ConnectProfile",
+                &(AUDIO_SOURCE_UUID,),
+            )
+            .await
+            {
+                tracing::warn!("[Bluetooth] ConnectProfile(A2DP) warning: {}", e);
+            }
         }
         trigger_autoplay(state_ref, autoplay_running);
     }
@@ -782,7 +809,7 @@ async fn monitor_loop(
     let mut last_respawn_time: Option<Instant> = None;
 
     loop {
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_millis(1000)).await;
 
         let cur_mode = {
             let s = state_ref.read().await;
@@ -829,6 +856,8 @@ async fn monitor_loop(
 
             let mut found_connected_dev = false;
             let mut dev_name = String::new();
+            let mut dev_addr = String::new();
+            let mut dev_path_found: Option<String> = None;
 
             for (path, ifaces) in &objects {
                 if let Some(dev) = ifaces.get("org.bluez.Device1") {
@@ -837,6 +866,8 @@ async fn monitor_loop(
                         && is_audio_device_props(path.as_str(), dev, player_path.as_deref())
                     {
                         found_connected_dev = true;
+                        dev_path_found = Some(path.as_str().to_string());
+                        dev_addr = dev.get("Address").map(val_to_str).unwrap_or_default();
                         dev_name = dev
                             .get("Alias")
                             .or_else(|| dev.get("Name"))
@@ -848,6 +879,7 @@ async fn monitor_loop(
             }
 
             let just_connected = found_connected_dev && !was_connected;
+            let just_disconnected = !found_connected_dev && was_connected;
 
             {
                 let mut s = state_ref.write().await;
@@ -876,12 +908,70 @@ async fn monitor_loop(
                 }
             }
 
+            let adapter_discoverable = objects
+                .iter()
+                .find(|(p, _)| p.as_str() == "/org/bluez/hci0")
+                .and_then(|(_, ifaces)| ifaces.get("org.bluez.Adapter1"))
+                .and_then(|ad| ad.get("Discoverable"))
+                .map(val_to_bool)
+                .unwrap_or(false);
+
+            if found_connected_dev && (cur_mode == "music" || cur_mode == "both") && adapter_discoverable {
+                // Always keep ISCAN off while connected (even if set_mode was called while already connected)
+                set_adapter_properties(conn, false, false).await;
+            }
+
             if just_connected && (cur_mode == "music" || cur_mode == "both") {
                 tracing::info!(
-                    "[Bluetooth] Device connected: {}. Triggering auto-play...",
+                    "[Bluetooth] Device connected: {}. Disabling ISCAN/SNIFF and triggering auto-play...",
                     dev_name
                 );
+                // Stop inquiry scanning while streaming audio over BCM43438A1 UART
+                set_adapter_properties(conn, false, false).await;
+
+                // Disable ACL SNIFF power-save mode on the active link (best-effort)
+                if !dev_addr.is_empty() {
+                    let addr_clone = dev_addr.clone();
+                    tokio::spawn(async move {
+                        let _ = tokio::process::Command::new("hcitool")
+                            .args(["lp", &addr_clone, "RSWITCH"])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status()
+                            .await;
+                    });
+                }
+
+                // In music-only mode, disconnect HFP after A2DP settles to avoid AT +CIEV/SCO interruptions
+                if cur_mode == "music" {
+                    if let Some(dp) = dev_path_found.clone() {
+                        let sr_hfp = state_ref.clone();
+                        let conn_hfp = conn.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(1500)).await;
+                            let still_music = {
+                                let s = sr_hfp.read().await;
+                                s.bt_mode == "music" && s.bt_connected
+                            };
+                            if still_music {
+                                let _ = dbus_call(
+                                    &conn_hfp,
+                                    "org.bluez",
+                                    &dp,
+                                    "org.bluez.Device1",
+                                    "DisconnectProfile",
+                                    &(HFP_AG_UUID,),
+                                )
+                                .await;
+                            }
+                        });
+                    }
+                }
+
                 trigger_autoplay(state_ref.clone(), autoplay_running.clone());
+            } else if just_disconnected && cur_mode != "off" {
+                // Restore discoverable/pairable so devices can reconnect or pair when idle
+                set_adapter_properties(conn, true, true).await;
             }
 
             if found_connected_dev

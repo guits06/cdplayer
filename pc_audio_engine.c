@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -18,13 +19,13 @@
 #include <time.h>
 #include <unistd.h>
 
-#define PC_RING_FRAMES 16384U
-#define PC_RING_MASK   (PC_RING_FRAMES - 1U)
-#define PC_JITTER_MIN_MS 12U
-#define PC_JITTER_MAX_MS 24U
-#define PC_JITTER_UP_MS   4U
-#define PC_JITTER_DOWN_MS 2U
-#define PC_JITTER_STABLE_US 30000000ULL
+#define PC_RING_FRAMES     16384U
+#define PC_RING_MASK       (PC_RING_FRAMES - 1U)
+#define PC_TOTAL_MIN_MS    28U
+#define PC_TOTAL_MAX_MS    72U
+#define PC_TOTAL_UP_MS      8U
+#define PC_TOTAL_DOWN_MS    2U
+#define PC_TOTAL_STABLE_US 60000000ULL
 
 typedef struct {
     int32_t data[PC_RING_FRAMES * 2U];
@@ -65,6 +66,13 @@ static uint64_t monotonic_us(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000L);
+}
+
+static void try_set_rt_priority(int prio) {
+    struct sched_param sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.sched_priority = prio;
+    (void)pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
 }
 
 static void set_error(const char* msg) {
@@ -203,7 +211,7 @@ static int try_open_pcm(
     snd_pcm_sw_params_t* sw;
     snd_pcm_sw_params_alloca(&sw);
     if (snd_pcm_sw_params_current(pcm, sw) == 0) {
-        (void)snd_pcm_sw_params_set_start_threshold(pcm, sw, period);
+        (void)snd_pcm_sw_params_set_start_threshold(pcm, sw, period * 2U);
         (void)snd_pcm_sw_params_set_avail_min(pcm, sw, period);
         (void)snd_pcm_sw_params(pcm, sw);
     }
@@ -235,9 +243,9 @@ static snd_pcm_t* open_alsa_best(const char* card_id, unsigned int rate, bool* o
         snprintf(candidates[n_cand++], sizeof(candidates[0]), "default");
     }
 
-    unsigned int low_period = rate / 375U;
-    if (low_period < 64U) low_period = 64U;
-    unsigned int safe_period = rate / 100U;
+    unsigned int low_period = rate / 200U; /* ~5.0 ms (240 @ 48k, 220 @ 44.1k, 480 @ 96k) */
+    if (low_period < 128U) low_period = 128U;
+    unsigned int safe_period = rate / 100U; /* ~10.0 ms */
     if (safe_period < 128U) safe_period = 128U;
 
     for (int i = 0; i < n_cand; i++) {
@@ -259,8 +267,16 @@ static snd_pcm_t* open_alsa_best(const char* card_id, unsigned int rate, bool* o
 
 static void* udp_rx_thread_func(void* arg) {
     (void)arg;
+    try_set_rt_priority(55);
     uint8_t buf[PC_MAX_UDP_PACKET];
     int32_t decode_buf[PC_MAX_FRAME_BATCH * 2U];
+    int32_t plc_buf[PC_MAX_FRAME_BATCH * 2U];
+
+    bool has_seq = false;
+    uint32_t expected_seq = 0;
+    int32_t prev_rx_l = 0;
+    int32_t prev_rx_r = 0;
+    uint32_t prev_rate = 0;
 
     uint32_t probe_rx_count = 0;
     uint32_t probe_rx_bytes = 0;
@@ -363,8 +379,31 @@ static void* udp_rx_thread_func(void* arg) {
 
                 if (decoded_frames > 0) {
                     uint32_t valid_rate = pc_is_supported_rate(pkt_rate);
+                    if (has_seq && valid_rate == prev_rate) {
+                        int32_t diff = (int32_t)(seq - expected_seq);
+                        if (diff < 0 && diff > -1000) {
+                            continue; /* drop out-of-order or duplicate packet */
+                        }
+                        if (diff >= 1 && diff <= 2) {
+                            size_t bridge = (size_t)diff * decoded_frames;
+                            if (bridge > PC_MAX_FRAME_BATCH) bridge = PC_MAX_FRAME_BATCH;
+                            int32_t next_l = decode_buf[0];
+                            int32_t next_r = decode_buf[1];
+                            for (size_t bi = 0; bi < bridge; bi++) {
+                                double t = (double)(bi + 1U) / (double)(bridge + 1U);
+                                plc_buf[bi * 2U + 0U] = (int32_t)((double)prev_rx_l + ((double)next_l - (double)prev_rx_l) * t);
+                                plc_buf[bi * 2U + 1U] = (int32_t)((double)prev_rx_r + ((double)next_r - (double)prev_rx_r) * t);
+                            }
+                            (void)ring_write_s32(&g_pc.ring, plc_buf, bridge);
+                        }
+                    }
                     atomic_store_explicit(&g_pc.incoming_rate, valid_rate, memory_order_release);
                     (void)ring_write_s32(&g_pc.ring, decode_buf, decoded_frames);
+                    prev_rx_l = decode_buf[(decoded_frames - 1U) * 2U + 0U];
+                    prev_rx_r = decode_buf[(decoded_frames - 1U) * 2U + 1U];
+                    expected_seq = seq + 1U;
+                    prev_rate = valid_rate;
+                    has_seq = true;
                     atomic_store_explicit(&g_pc.has_audio, true, memory_order_release);
                 }
                 continue;
@@ -395,6 +434,7 @@ static void* udp_rx_thread_func(void* arg) {
 
 static void* alsa_tx_thread_func(void* arg) {
     (void)arg;
+    try_set_rt_priority(60);
     snd_pcm_t* pcm = NULL;
     bool is_s16 = false;
     unsigned int open_rate = 0;
@@ -405,9 +445,10 @@ static void* alsa_tx_thread_func(void* arg) {
     int32_t last_l = 0;
     int32_t last_r = 0;
     bool primed = false;
+    bool need_fade_in = false;
     double ema_fill = 0.0;
     int slip_cooldown = 0;
-    unsigned int jitter_target_ms = PC_JITTER_MIN_MS;
+    unsigned int total_target_ms = PC_TOTAL_MIN_MS;
     uint64_t last_jitter_adjust_us = monotonic_us();
 
     while (!atomic_load_explicit(&g_pc.stop_requested, memory_order_relaxed)) {
@@ -437,65 +478,93 @@ static void* alsa_tx_thread_func(void* arg) {
             }
             open_rate = desired_rate;
             primed = false;
-            ema_fill = (double)((open_rate * jitter_target_ms) / 1000U);
+            need_fade_in = false;
+            ema_fill = (double)((open_rate * total_target_ms) / 1000U);
             slip_cooldown = 0;
             fprintf(stderr, "[pc_audio_engine] ALSA abierto: %s (%s, %u Hz)\n",
                     chosen_dev, is_s16 ? "S16_LE" : "S32_LE", open_rate);
             fflush(stderr);
         }
 
-        size_t chunk_frames = open_rate / 375U;
-        if (chunk_frames < 64U) chunk_frames = 64U;
+        size_t chunk_frames = open_rate / 200U; /* ~5.0 ms matching ALSA period */
+        if (chunk_frames < 128U) chunk_frames = 128U;
         if (chunk_frames > 512U) chunk_frames = 512U;
 
         uint64_t now_us = monotonic_us();
-        if (jitter_target_ms > PC_JITTER_MIN_MS &&
-            now_us - last_jitter_adjust_us >= PC_JITTER_STABLE_US) {
-            jitter_target_ms = (jitter_target_ms > PC_JITTER_MIN_MS + PC_JITTER_DOWN_MS)
-                ? jitter_target_ms - PC_JITTER_DOWN_MS
-                : PC_JITTER_MIN_MS;
+        if (total_target_ms > PC_TOTAL_MIN_MS &&
+            now_us - last_jitter_adjust_us >= PC_TOTAL_STABLE_US) {
+            total_target_ms = (total_target_ms > PC_TOTAL_MIN_MS + PC_TOTAL_DOWN_MS)
+                ? total_target_ms - PC_TOTAL_DOWN_MS
+                : PC_TOTAL_MIN_MS;
             last_jitter_adjust_us = now_us;
-            fprintf(stderr, "[pc_audio_engine] Audio estable; jitter objetivo reducido a %u ms.\n",
-                    jitter_target_ms);
+            fprintf(stderr, "[pc_audio_engine] Audio estable; buffer objetivo reducido a %u ms.\n",
+                    total_target_ms);
             fflush(stderr);
         }
 
-        size_t target_frames = (open_rate * jitter_target_ms) / 1000U;
-        size_t max_backlog = (open_rate * PC_JITTER_MAX_MS) / 1000U;
+        size_t target_total_frames = (open_rate * total_target_ms) / 1000U;
+        size_t max_backlog = target_total_frames + (open_rate * 40U) / 1000U;
+
+        snd_pcm_sframes_t alsa_delay = 0;
+        bool pcm_running = (snd_pcm_state(pcm) == SND_PCM_STATE_RUNNING);
+        bool have_delay = (pcm_running && snd_pcm_delay(pcm, &alsa_delay) == 0 && alsa_delay >= 0);
+        size_t hw_queued = have_delay ? (size_t)alsa_delay : 0U;
         size_t avail = ring_avail(&g_pc.ring);
 
         if (avail > max_backlog) {
-            ring_skip_s32(&g_pc.ring, avail - target_frames);
-            avail = ring_avail(&g_pc.ring);
-            ema_fill = (double)target_frames;
+            size_t desired_ring = target_total_frames;
+            if (hw_queued >= target_total_frames) {
+                desired_ring = chunk_frames * 2U;
+            } else {
+                desired_ring = target_total_frames - hw_queued;
+                if (desired_ring < chunk_frames * 2U) desired_ring = chunk_frames * 2U;
+            }
+            if (avail > desired_ring) {
+                ring_skip_s32(&g_pc.ring, avail - desired_ring);
+                avail = ring_avail(&g_pc.ring);
+                ema_fill = (double)(avail + hw_queued);
+            }
         }
 
         if (!primed) {
-            if (avail < target_frames) {
+            if (avail < target_total_frames) {
                 usleep(1000);
                 continue;
             }
             primed = true;
-            ema_fill = (double)avail;
+            ema_fill = (double)(avail + hw_queued);
+        }
+
+        if (avail == 0) {
+            /* Keep waiting seamlessly as long as ALSA hardware DMA still holds > 2.5 ms */
+            if (have_delay && hw_queued > (chunk_frames / 2U)) {
+                usleep(500);
+                continue;
+            }
+            /* Short grace poll (~1.5 ms) before declaring a real underrun */
+            for (int w = 0; w < 3 && avail == 0 && !atomic_load_explicit(&g_pc.stop_requested, memory_order_relaxed); w++) {
+                usleep(500);
+                avail = ring_avail(&g_pc.ring);
+            }
         }
 
         size_t got = 0;
         if (avail == 0) {
-            if (primed) {
-                unsigned int previous_target_ms = jitter_target_ms;
-                if (jitter_target_ms < PC_JITTER_MAX_MS) {
-                    unsigned int next_target_ms = jitter_target_ms + PC_JITTER_UP_MS;
-                    jitter_target_ms = (next_target_ms < PC_JITTER_MAX_MS)
+            if (primed && (last_l != 0 || last_r != 0)) {
+                unsigned int previous_target_ms = total_target_ms;
+                if (total_target_ms < PC_TOTAL_MAX_MS) {
+                    unsigned int next_target_ms = total_target_ms + PC_TOTAL_UP_MS;
+                    total_target_ms = (next_target_ms < PC_TOTAL_MAX_MS)
                         ? next_target_ms
-                        : PC_JITTER_MAX_MS;
+                        : PC_TOTAL_MAX_MS;
                 }
                 last_jitter_adjust_us = now_us;
                 fprintf(stderr,
-                        "[pc_audio_engine] Audio underrun; jitter objetivo %u -> %u ms (máximo %u ms).\n",
-                        previous_target_ms, jitter_target_ms, PC_JITTER_MAX_MS);
+                        "[pc_audio_engine] Audio underrun real; buffer objetivo %u -> %u ms (máximo %u ms, hw=%zu).\n",
+                        previous_target_ms, total_target_ms, PC_TOTAL_MAX_MS, hw_queued);
                 fflush(stderr);
             }
-            /* Graceful fade-out to prevent click on momentary underrun */
+            /* Graceful fade-out to prevent click on genuine underrun */
             for (size_t i = 0; i < chunk_frames; i++) {
                 float g = 1.0f - ((float)i / (float)chunk_frames);
                 frame_buf[i * 2U + 0U] = (int32_t)((float)last_l * g);
@@ -504,6 +573,7 @@ static void* alsa_tx_thread_func(void* arg) {
             last_l = 0;
             last_r = 0;
             primed = false;
+            need_fade_in = true;
             got = chunk_frames;
         } else {
             size_t to_read = (avail < chunk_frames) ? avail : chunk_frames;
@@ -512,17 +582,28 @@ static void* alsa_tx_thread_func(void* arg) {
                 continue;
             }
 
-            /* Gentle micro-drift compensation using EMA of ring fill */
-            ema_fill = ema_fill * 0.995 + (double)ring_avail(&g_pc.ring) * 0.005;
+            if (need_fade_in) {
+                size_t fade_n = open_rate / 500U; /* ~2 ms */
+                if (fade_n > got) fade_n = got;
+                for (size_t i = 0; i < fade_n; i++) {
+                    float g = (float)(i + 1U) / (float)fade_n;
+                    frame_buf[i * 2U + 0U] = (int32_t)((float)frame_buf[i * 2U + 0U] * g);
+                    frame_buf[i * 2U + 1U] = (int32_t)((float)frame_buf[i * 2U + 1U] * g);
+                }
+                need_fade_in = false;
+            }
+
+            /* Gentle micro-drift compensation using EMA of total (ring + ALSA) fill */
+            ema_fill = ema_fill * 0.995 + (double)(ring_avail(&g_pc.ring) + hw_queued) * 0.005;
             if (slip_cooldown > 0) {
                 slip_cooldown--;
-            } else if (got >= 4U && ema_fill > (double)target_frames * 2.2) {
+            } else if (got >= 4U && ema_fill > (double)target_total_frames * 1.65) {
                 /* Drop 1 frame by crossfading last 2 frames */
                 frame_buf[(got - 2U) * 2U + 0U] = (int32_t)(((int64_t)frame_buf[(got - 2U) * 2U + 0U] + frame_buf[(got - 1U) * 2U + 0U]) / 2);
                 frame_buf[(got - 2U) * 2U + 1U] = (int32_t)(((int64_t)frame_buf[(got - 2U) * 2U + 1U] + frame_buf[(got - 1U) * 2U + 1U]) / 2);
                 got--;
-                slip_cooldown = 12;
-            } else if (got < 512U && got >= 2U && ema_fill < (double)target_frames * 0.45) {
+                slip_cooldown = 40;
+            } else if (got < 512U && got >= 2U && ema_fill < (double)target_total_frames * 0.55) {
                 /* Insert 1 interpolated frame */
                 int32_t al = frame_buf[(got - 1U) * 2U + 0U];
                 int32_t ar = frame_buf[(got - 1U) * 2U + 1U];
@@ -533,7 +614,7 @@ static void* alsa_tx_thread_func(void* arg) {
                 frame_buf[(got - 1U) * 2U + 0U] = (int32_t)(((int64_t)bl + al) / 2);
                 frame_buf[(got - 1U) * 2U + 1U] = (int32_t)(((int64_t)br + ar) / 2);
                 got++;
-                slip_cooldown = 12;
+                slip_cooldown = 40;
             }
 
             last_l = frame_buf[(got - 1U) * 2U + 0U];

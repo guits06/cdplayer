@@ -26,8 +26,8 @@
 
 #define CAP_RING_FRAMES 32768U
 #define CAP_RING_MASK   (CAP_RING_FRAMES - 1U)
-#define CAP_MAX_BACKLOG_MS 16U
-#define CAP_PRE_ROLL_MS 12U
+#define CAP_MAX_BACKLOG_MS 60U
+#define CAP_PRE_ROLL_MS 16U
 
 typedef enum {
     ST_IDLE = 0,
@@ -526,7 +526,7 @@ static void* net_worker_func(void* arg) {
         if (cap_avail() == 0) {
             pthread_mutex_lock(&g_wake_mutex);
             struct timespec ts;
-            clock_gettime(CLOCK_REALTIME, &ts);
+            clock_gettime(CLOCK_MONOTONIC, &ts);
             ts.tv_nsec += 50000000L; /* 50 ms max wake */
             if (ts.tv_nsec >= 1000000000L) {
                 ts.tv_sec += 1;
@@ -717,6 +717,12 @@ static void* net_worker_func(void* arg) {
                 preroll_w = preroll_count = 0;
             }
 
+            /* Set TCP control socket non-blocking so keepalive never stalls audio loop */
+            {
+                int tflags = fcntl(tcp_fd, F_GETFL, 0);
+                if (tflags >= 0) (void)fcntl(tcp_fd, F_SETFL, tflags | O_NONBLOCK);
+            }
+
             st = ST_STREAMING;
             continue; /* read_buf was already appended to preroll and flushed above */
         }
@@ -735,11 +741,12 @@ static void* net_worker_func(void* arg) {
                 }
             }
 
-            /* Periodic TCP & UDP keepalive every 2 seconds */
+            /* Periodic TCP & UDP keepalive every 2 seconds (non-blocking TCP) */
             uint64_t t_now = now_us();
             if (t_now - last_ping_us >= 2000000ULL) {
                 last_ping_us = t_now;
-                if (!tcp_send_all(tcp_fd, "PING\n", 5)) {
+                ssize_t pn = send(tcp_fd, "PING\n", 5, MSG_NOSIGNAL | MSG_DONTWAIT);
+                if (pn == 0 || (pn < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
                     if (g_cfg.verbose) fprintf(stderr, "[sender] Conexión TCP perdida con Pi.\n");
                     close(udp_fd);
                     close(tcp_fd);
@@ -933,6 +940,12 @@ int main(int argc, char* argv[]) {
             g_cfg.sink_name, g_cfg.rate, g_cfg.idle_timeout_sec, g_cfg.retry_interval_sec);
     fflush(stdout);
 
+    pthread_condattr_t cattr;
+    pthread_condattr_init(&cattr);
+    pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+    pthread_cond_init(&g_wake_cond, &cattr);
+    pthread_condattr_destroy(&cattr);
+
     pthread_t net_th;
     pthread_create(&net_th, NULL, net_worker_func, NULL);
 
@@ -1019,14 +1032,22 @@ int main(int argc, char* argv[]) {
             .rate = g_cfg.rate,
             .channels = 2
         };
-        pa_stream* stream = pa_stream_new(ctx, "RPi Hi-Fi Monitor", &ss, NULL);
+        pa_proplist* props = pa_proplist_new();
+        if (props) {
+            char lat_str[32];
+            snprintf(lat_str, sizeof(lat_str), "%u/%u", g_cfg.rate / 200U, g_cfg.rate); /* 5 ms quantum request */
+            pa_proplist_sets(props, "node.latency", lat_str);
+            pa_proplist_sets(props, PA_PROP_MEDIA_ROLE, "music");
+        }
+        pa_stream* stream = pa_stream_new_with_proplist(ctx, "RPi Hi-Fi Monitor", &ss, NULL, props);
+        if (props) pa_proplist_free(props);
         char monitor_name[160];
         snprintf(monitor_name, sizeof(monitor_name), "%s.monitor", g_cfg.sink_name);
 
         uint32_t frag_frames = g_cfg.rate / 400U; /* 2.5 ms */
         if (frag_frames < 64U) frag_frames = 64U;
         pa_buffer_attr ba;
-        ba.maxlength = (uint32_t)(((uint64_t)pa_bytes_per_second(&ss) * CAP_MAX_BACKLOG_MS) / 1000U);
+        ba.maxlength = (uint32_t)-1;
         ba.tlength = (uint32_t)-1;
         ba.prebuf = (uint32_t)-1;
         ba.minreq = (uint32_t)-1;

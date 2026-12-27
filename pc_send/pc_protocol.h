@@ -170,7 +170,7 @@ static inline PcStreamProfile pc_select_stream_profile(
     } else if (effective_mbps >= 5.5 && loss_pct == 0) {
         prof.stream_rate = base_rate;
         prof.format = PC_FMT_PCM24_LE;
-        prof.packet_frames = (rtt_ms <= 4.0) ? 120U : 240U; /* 2.5 ms or 5 ms */
+        prof.packet_frames = (base_rate == 44100U) ? 220U : 240U; /* ~5.0 ms (<=1500 MTU, halves IRQ load) */
         prof.kbps = (base_rate * 48U) / 1000U;
         if (base_rate == 44100U) {
             strcpy(prof.codec_label, "24-bit/44.1kHz");
