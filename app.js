@@ -39,10 +39,6 @@ const btnPCAudio = document.getElementById("btn-pc-audio");
 const btnBluetooth = document.getElementById("btn-bluetooth");
 const bufferSelect = document.getElementById("buffer-select");
 
-
-
-const modulesListEl = document.getElementById("modules-list");
-
 // Utility: format seconds to mm:ss
 function formatTime(secs) {
     if (isNaN(secs) || secs < 0) return "00:00";
@@ -137,7 +133,7 @@ function updateUI(status) {
         btnEject.disabled = true;
         btnRefresh.disabled = true;
         
-        cdStatusText.textContent = "BLUETOOTH LDAC";
+        cdStatusText.textContent = "BLUETOOTH AUDIO";
         cdStatusText.style.color = "var(--accent-primary, #89b4fa)";
         
         if (status.bt_status === "playing") {
@@ -151,7 +147,7 @@ function updateUI(status) {
         }
 
         currentTrackTitle.textContent = status.bt_title || (status.bt_connected ? "Esperando audio del móvil..." : "Conecta tu móvil por Bluetooth");
-        currentTrackSubtitle.textContent = status.bt_artist ? (status.bt_artist + (status.bt_album ? " — " + status.bt_album : "")) : "Audio Inalámbrico Bit-Perfect";
+        currentTrackSubtitle.textContent = status.bt_artist ? (status.bt_artist + (status.bt_album ? " — " + status.bt_album : "")) : "Audio Inalámbrico (AAC/SBC)";
         
         if (status.bt_duration > 0) {
             timeElapsed.textContent = formatTime(status.bt_elapsed);
@@ -283,19 +279,7 @@ function updateUI(status) {
         }
     }
 
-    // Dispatch global event for injected modules
     window.currentStatus = status;
-    window.dispatchEvent(new CustomEvent("cdplayer:status", { detail: status }));
-
-    // Sync Dynamic Module Injected UIs
-    if (status.modules) {
-        syncModuleUIs(status.modules);
-    }
-
-    // Sync Dynamic Modules UI
-    if (modulesListEl && status.modules) {
-        renderModules(status.modules);
-    }
 
     // Render Tracklist
     renderTracklist(status.tracks, status.current_track, status.state);
@@ -440,140 +424,6 @@ function setupEvents() {
         const targetTime = percentage * activeTrack.duration;
         sendCommand("seek", { position: targetTime });
     });
-}
-
-let cachedModulesHash = "";
-
-function renderModules(modules) {
-    if (!modulesListEl) return;
-    const hash = JSON.stringify(modules);
-    if (hash === cachedModulesHash) return;
-    cachedModulesHash = hash;
-
-    if (!modules || modules.length === 0) {
-        modulesListEl.innerHTML = '<div style="color: #6c7086; font-size: 0.9rem; padding: 0.5rem 0;">No se han detectado módulos en <code>modules/</code>.</div>';
-        return;
-    }
-
-    modulesListEl.innerHTML = "";
-    modules.forEach(mod => {
-        const item = document.createElement("div");
-        item.className = "module-item-card";
-        item.style.cssText = "background: rgba(30, 30, 46, 0.4); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 12px; padding: 0.85rem 1rem; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 1rem;";
-
-        const webBtn = (mod.enabled && mod.web && mod.web.enabled) ? `
-            <a href="http://${window.location.hostname}:${mod.web.port || 8088}/" target="_blank" class="action-btn secondary" style="font-size: 0.8rem; padding: 0.35rem 0.75rem; text-decoration: none; border-color: #89b4fa; color: #89b4fa;">
-                🌐 ${escapeHtml(mod.web.label || 'Web UI')} (:${mod.web.port || 8088})
-            </a>
-        ` : '';
-
-        const capsBadges = (mod.capabilities && mod.capabilities.length > 0) ? `
-            <div style="margin-top: 0.3rem; display: flex; gap: 0.35rem; flex-wrap: wrap;">
-                ${mod.capabilities.map(c => `<span style="font-size: 0.65rem; background: rgba(137, 180, 250, 0.15); color: #89b4fa; border: 1px solid rgba(137, 180, 250, 0.25); padding: 0.1rem 0.4rem; border-radius: 4px; font-weight: 600;">+${escapeHtml(c)}</span>`).join('')}
-            </div>
-        ` : '';
-
-        item.innerHTML = `
-            <div style="display: flex; align-items: center; gap: 0.85rem; flex: 1; min-width: 260px;">
-                <div style="font-size: 1.8rem; background: rgba(255, 255, 255, 0.05); width: 44px; height: 44px; display: flex; align-items: center; justify-content: center; border-radius: 10px; flex-shrink: 0;">
-                    ${mod.icon || '🧩'}
-                </div>
-                <div>
-                    <div style="display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
-                        <span style="font-weight: 700; color: #cdd6f4; font-size: 0.95rem;">${escapeHtml(mod.name || mod.id)}</span>
-                        <span style="font-size: 0.7rem; background: rgba(203, 166, 247, 0.15); color: #cba6f7; padding: 0.15rem 0.4rem; border-radius: 4px; font-weight: 600;">v${escapeHtml(mod.version || '1.0')}</span>
-                    </div>
-                    <p style="margin: 0.2rem 0 0 0; font-size: 0.82rem; color: #a6adc8; line-height: 1.3;">
-                        ${escapeHtml(mod.description || '')}
-                    </p>
-                    ${capsBadges}
-                </div>
-            </div>
-            <div style="display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap;">
-                <span style="font-size: 0.75rem; font-weight: 700; padding: 0.3rem 0.65rem; border-radius: 9999px; ${mod.enabled ? 'background: rgba(166, 227, 161, 0.18); color: #a6e3a1; border: 1px solid #a6e3a1;' : 'background: rgba(166, 173, 200, 0.12); color: #6c7086; border: 1px solid rgba(166, 173, 200, 0.2);'}">
-                    ${mod.enabled ? '🟢 Activo' : '⚪ Inactivo'}
-                </span>
-                ${webBtn}
-                <button class="action-btn ${mod.enabled ? 'danger' : 'secondary'} btn-mod-toggle" data-id="${mod.id}" style="font-size: 0.8rem; padding: 0.35rem 0.85rem; min-width: 105px;">
-                    ${mod.enabled ? 'Desactivar' : 'Activar Mod'}
-                </button>
-            </div>
-        `;
-
-        const btn = item.querySelector(".btn-mod-toggle");
-        if (btn) {
-            btn.addEventListener("click", async () => {
-                btn.disabled = true;
-                btn.textContent = "Procesando...";
-                try {
-                    await sendCommand("modules/toggle", { id: mod.id, enabled: !mod.enabled });
-                    cachedModulesHash = "";
-                    await fetchStatus();
-                } catch(e) {
-                    console.error("Error toggling module:", e);
-                } finally {
-                    btn.disabled = false;
-                }
-            });
-        }
-
-        modulesListEl.appendChild(item);
-    });
-}
-
-const loadedModUIs = new Set();
-
-async function syncModuleUIs(modules) {
-    if (!modules) return;
-    const dashboardSlot = document.getElementById("module-slot-dashboard");
-    if (!dashboardSlot) return;
-
-    for (const mod of modules) {
-        const containerId = `mod-ui-${mod.id}`;
-        let container = document.getElementById(containerId);
-
-        if (mod.enabled && mod.ui) {
-            if (!container && !loadedModUIs.has(mod.id)) {
-                loadedModUIs.add(mod.id);
-                try {
-                    const resp = await fetch(`${API_BASE}/api/modules/${mod.id}/ui`);
-                    if (resp.ok) {
-                        const data = await resp.json();
-                        container = document.createElement("div");
-                        container.id = containerId;
-                        container.className = `mod-injected-ui mod-injected-${mod.id}`;
-                        if (data.css) {
-                            const styleEl = document.createElement("style");
-                            styleEl.textContent = data.css;
-                            container.appendChild(styleEl);
-                        }
-                        const htmlWrapper = document.createElement("div");
-                        htmlWrapper.innerHTML = data.html || "";
-                        container.appendChild(htmlWrapper);
-
-                        dashboardSlot.appendChild(container);
-
-                        if (data.js) {
-                            try {
-                                const fn = new Function(data.js);
-                                fn();
-                            } catch(err) {
-                                console.error(`Error running script for module ${mod.id}:`, err);
-                            }
-                        }
-                    }
-                } catch(e) {
-                    console.error(`Error loading UI for module ${mod.id}:`, e);
-                    loadedModUIs.delete(mod.id);
-                }
-            }
-        } else {
-            if (container) {
-                container.remove();
-                loadedModUIs.delete(mod.id);
-            }
-        }
-    }
 }
 
 // Initial initialization

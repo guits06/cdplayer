@@ -1,0 +1,56 @@
+--- a/src/a2dp-aac.c
++++ b/src/a2dp-aac.c
+@@ -476,6 +476,7 @@
+ 	rtp_state_init(&rtp, rate, 90000);
+ 
+ 	int markbit_quirk = -3;
++	bool need_intr = false;
+ 
+ 	debug_transport_pcm_thread_loop(t_pcm, "START");
+ 	for (ba_transport_pcm_state_set_running(t_pcm);;) {
+@@ -503,6 +504,13 @@
+ 			continue;
+ 		}
+ 
++		if (missing_rtp_frames > 0) {
++			ffb_rewind(&latm);
++			need_intr = true;
++		}
++
++		if ((size_t)(rtp_latm - (uint8_t *)bt.data) >= (size_t)len)
++			continue;
+ 		size_t rtp_latm_len = len - (rtp_latm - (uint8_t *)bt.data);
+ 
+ 		/* If in the first N packets mark bit is not set, it might mean, that
+@@ -537,18 +545,28 @@
+ 		unsigned int valid = ffb_len_out(&latm);
+ 		CStreamInfo *info;
+ 
+-		if ((err = aacDecoder_Fill(handle, (uint8_t **)&latm.data, &data_len, &valid)) != AAC_DEC_OK)
++		if ((err = aacDecoder_Fill(handle, (uint8_t **)&latm.data, &data_len, &valid)) != AAC_DEC_OK) {
+ 			error("AAC buffer fill error: %s", aacdec_strerror(err));
+-		else if ((err = aacDecoder_DecodeFrame(handle, pcm.tail, ffb_blen_in(&pcm), 0)) != AAC_DEC_OK)
++			need_intr = true;
++		}
++		else if ((err = aacDecoder_DecodeFrame(handle, pcm.tail, ffb_len_in(&pcm), need_intr ? AACDEC_INTR : 0)) != AAC_DEC_OK) {
+ 			error("AAC decode frame error: %s", aacdec_strerror(err));
++			need_intr = true;
++		}
+ 		else if ((info = aacDecoder_GetStreamInfo(handle)) == NULL)
+ 			error("Couldn't get AAC stream info");
+ 		else {
++			need_intr = false;
+ 
+ 			if ((unsigned int)info->numChannels != channels)
+ 				warn("AAC channels mismatch: %u != %u", info->numChannels, channels);
+ 
+-			const size_t samples = (size_t)info->frameSize * channels;
++			if (info->frameSize <= 0 || info->numChannels <= 0 || (size_t)info->frameSize * channels > ffb_len_in(&pcm)) {
++				warn("AAC decoded frame size out of bounds: frames=%d ch=%d", info->frameSize, info->numChannels);
++				ffb_rewind(&latm);
++				continue;
++			}
++			const size_t samples = (size_t)info->frameSize * channels;
+ 			io_pcm_scale(t_pcm, pcm.data, samples);
+ 			if (io_pcm_write(t_pcm, pcm.data, samples) == -1)
+ 				error("PCM write error: %s", strerror(errno));

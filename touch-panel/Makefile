@@ -1,7 +1,7 @@
 CXX ?= g++
 CXXFLAGS ?= -O3 -Wall -Wextra -std=c++17
 INCLUDES = `sdl2-config --cflags`
-LIBS = `sdl2-config --libs` -lSDL2_ttf -lSDL2_image -lcurl -lpthread -ldl
+LIBS = `sdl2-config --libs` -lSDL2_ttf -lSDL2_image -lcurl -lpthread
 
 TARGET = cdpanel
 SRC = cdpanel.cpp

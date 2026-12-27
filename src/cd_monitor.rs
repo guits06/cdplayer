@@ -1,7 +1,7 @@
 use crate::bluetooth::BluetoothController;
 use crate::cdda_ffi::{self, c_char_to_string, CDDiscInfoC};
 use crate::hardware::{check_cd_inserted, get_cd_device, set_drive_speed};
-use crate::modules::ModuleManager;
+use crate::lyrics::LyricsManager;
 use crate::musicbrainz::query_musicbrainz;
 use crate::playback::start_playback_unsafe;
 use crate::state::{PlayerState, TrackInfo};
@@ -16,6 +16,7 @@ use tokio::sync::RwLock;
 pub async fn auto_enrich_musicbrainz(
     expected_leadout: i32,
     state_ref: Arc<RwLock<PlayerState>>,
+    lyrics: Option<Arc<LyricsManager>>,
 ) {
     let (offsets, actual_durations, num_tracks) = {
         let s = state_ref.read().await;
@@ -43,59 +44,72 @@ pub async fn auto_enrich_musicbrainz(
         return;
     }
 
-    let mut s = state_ref.write().await;
-    if s.toc_leadout != expected_leadout || s.tracks.is_empty() {
-        return;
-    }
-    if !s.album_title.is_empty() {
-        return;
-    }
+    let meta_opt = {
+        let mut s = state_ref.write().await;
+        if s.toc_leadout != expected_leadout || s.tracks.is_empty() {
+            return;
+        }
+        if !s.album_title.is_empty() {
+            return;
+        }
 
-    s.album_title = if !best.title.is_empty() {
-        best.title.clone()
-    } else {
-        s.album_title.clone()
-    };
-    s.album_artist = if !best.artist.is_empty() {
-        best.artist.clone()
-    } else {
-        s.album_artist.clone()
-    };
-    s.cover_url = if !best.cover_url.is_empty() {
-        best.cover_url.clone()
-    } else {
-        s.cover_url.clone()
-    };
+        s.album_title = if !best.title.is_empty() {
+            best.title.clone()
+        } else {
+            s.album_title.clone()
+        };
+        s.album_artist = if !best.artist.is_empty() {
+            best.artist.clone()
+        } else {
+            s.album_artist.clone()
+        };
+        s.cover_url = if !best.cover_url.is_empty() {
+            best.cover_url.clone()
+        } else {
+            s.cover_url.clone()
+        };
 
-    let mb_tracks: HashMap<i32, &crate::musicbrainz::MbTrackInfo> =
-        best.tracks.iter().map(|t| (t.track, t)).collect();
+        let mb_tracks: HashMap<i32, &crate::musicbrainz::MbTrackInfo> =
+            best.tracks.iter().map(|t| (t.track, t)).collect();
 
-    for tr in &mut s.tracks {
-        if let Some(mb_t) = mb_tracks.get(&tr.track) {
-            if !mb_t.title.is_empty() {
-                tr.title = mb_t.title.clone();
-                if let Ok(c_title) = CString::new(tr.title.clone()) {
-                    unsafe {
-                        cdda_ffi::cdda_set_track_title(tr.track, c_title.as_ptr());
+        for tr in &mut s.tracks {
+            if let Some(mb_t) = mb_tracks.get(&tr.track) {
+                if !mb_t.title.is_empty() {
+                    tr.title = mb_t.title.clone();
+                    if let Ok(c_title) = CString::new(tr.title.clone()) {
+                        unsafe {
+                            cdda_ffi::cdda_set_track_title(tr.track, c_title.as_ptr());
+                        }
                     }
                 }
-            }
-            if !mb_t.artist.is_empty() {
-                tr.artist = mb_t.artist.clone();
+                if !mb_t.artist.is_empty() {
+                    tr.artist = mb_t.artist.clone();
+                }
             }
         }
-    }
 
-    tracing::info!(
-        "[MusicBrainz] Metadatos aplicados automáticamente: {} - {} (diff={}s)",
-        s.album_artist,
-        s.album_title,
-        best.duration_diff
-    );
+        tracing::info!(
+            "[MusicBrainz] Metadatos aplicados automáticamente: {} - {} (diff={}s)",
+            s.album_artist,
+            s.album_title,
+            best.duration_diff
+        );
+
+        if matches!(s.state.as_str(), "playing" | "paused" | "starting" | "idle") {
+            Some(s.current_track_lyrics_meta())
+        } else {
+            None
+        }
+    };
+
+    if let (Some(ref ly), Some(meta)) = (lyrics, meta_opt) {
+        ly.request_for_track(&meta.0, &meta.1, &meta.2, meta.3).await;
+    }
 }
 
 pub fn get_track_list(
     state_ref: Option<Arc<RwLock<PlayerState>>>,
+    lyrics: Option<Arc<LyricsManager>>,
 ) -> (Vec<TrackInfo>, String, String, i32, Vec<(i32, i32)>) {
     let dev = get_cd_device();
     if !Path::new(&dev).exists() {
@@ -289,7 +303,7 @@ pub fn get_track_list(
             }
 
             if has_tracks && no_title && leadout_capture > 0 {
-                auto_enrich_musicbrainz(leadout_capture, sr_clone).await;
+                auto_enrich_musicbrainz(leadout_capture, sr_clone, lyrics).await;
             }
         });
     }
@@ -300,7 +314,7 @@ pub fn get_track_list(
 pub fn spawn_cd_insertion_monitor(
     state_ref: Arc<RwLock<PlayerState>>,
     bluetooth: Arc<BluetoothController>,
-    modules: Arc<ModuleManager>,
+    lyrics: Arc<LyricsManager>,
 ) {
     tokio::spawn(async move {
         let mut last_disc_present = false;
@@ -335,22 +349,27 @@ pub fn spawn_cd_insertion_monitor(
 
             if !disc_present {
                 toc_failed_since = None;
-                let mut s = state_ref.write().await;
-                if s.state != "pc_audio"
-                    && s.state != "bluetooth"
-                    && (last_disc_present || s.state != "no_disc")
+                let mut should_clear_lyrics = false;
                 {
-                    s.tracks.clear();
-                    s.album_title.clear();
-                    s.album_artist.clear();
-                    s.cover_url.clear();
-                    s.state = "no_disc".to_string();
+                    let mut s = state_ref.write().await;
+                    if s.state != "pc_audio"
+                        && s.state != "bluetooth"
+                        && (last_disc_present || s.state != "no_disc")
+                    {
+                        s.tracks.clear();
+                        s.album_title.clear();
+                        s.album_artist.clear();
+                        s.cover_url.clear();
+                        s.state = "no_disc".to_string();
+                        should_clear_lyrics = true;
+                    }
+                }
+                if should_clear_lyrics {
+                    lyrics.clear().await;
                 }
             } else if disc_present && !last_disc_present {
                 let _ = tokio::task::spawn_blocking(|| set_drive_speed(2)).await;
                 tracing::info!("Disco detectado en el lector. Interrumpiendo otros modos y cargando CD...");
-
-                modules.stop_study_stream(state_ref.clone()).await;
 
                 let bt_active = { state_ref.read().await.bluetooth_active };
                 if bt_active {
@@ -366,7 +385,7 @@ pub fn spawn_cd_insertion_monitor(
             }
 
             if disc_present && (!last_disc_present || toc_failed_since.is_some()) {
-                let toc_res = tokio::task::spawn_blocking(|| get_track_list(None)).await;
+                let toc_res = tokio::task::spawn_blocking(|| get_track_list(None, None)).await;
                 let (tracks, title, artist, leadout, raw_offsets) = match toc_res {
                     Ok(res) => res,
                     Err(_) => (Vec::new(), String::new(), String::new(), 0, Vec::new()),
@@ -399,7 +418,7 @@ pub fn spawn_cd_insertion_monitor(
                     start_playback_unsafe(
                         state_ref.clone(),
                         Some(bluetooth.clone()),
-                        Some(modules.clone()),
+                        Some(lyrics.clone()),
                         first_track_num,
                         0.0,
                     )
@@ -407,8 +426,9 @@ pub fn spawn_cd_insertion_monitor(
 
                     if no_title && leadout_copy > 0 {
                         let sr = state_ref.clone();
+                        let ly = lyrics.clone();
                         tokio::spawn(async move {
-                            auto_enrich_musicbrainz(leadout_copy, sr).await;
+                            auto_enrich_musicbrainz(leadout_copy, sr, Some(ly)).await;
                         });
                     }
                 } else {

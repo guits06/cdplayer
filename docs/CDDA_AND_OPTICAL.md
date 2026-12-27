@@ -1,0 +1,49 @@
+# Motor Óptico CDDA y Restricciones de Hardware
+
+## Hardware Verificado
+
+- Unidad óptica: `HL-DT-ST DVDRAM GT30N` (`/dev/sr0`).
+- Puente USB-SATA: `Initio INIC-1618L` (`13fd:0840`).
+
+## Prohibiciones de Hardware (No Negociables)
+
+- **NUNCA enviar SCSI `SET STREAMING (0xB6)` vía `CDROM_SEND_PACKET`**: En `HL-DT-ST DVDRAM GT30N` + `Initio 13fd:0840`, `0xB6` eleva `CURRENT_READ` de `10.0x (1764 KB/s)` a `24.0x (4234 KB/s)` y bloquea el puente USB-SATA (`DID_ERROR host=0x7`, `INQUIRY result too short (5)`) hasta desconectar físicamente los 5 V USB.
+- **NUNCA enviar SCSI `START STOP UNIT (0x1B)` ni hacer polling agresivo `GESN (0x4A)`**.
+- Usar exclusivamente ioctls estándar Linux: `CDROM_LOCKDOOR (0x5329)`, `CDROM_SELECT_SPEED (0x5322)` y `CDROM_DRIVE_STATUS (0x5326)`.
+
+## Regla `udev` en la Raspberry Pi
+
+Debe permanecer activa `/etc/udev/rules.d/59-cdplayer-no-blkid.rules`:
+
+```udev
+SUBSYSTEM=="block", KERNEL=="sr[0-9]*", ENV{UDEV_DISABLE_PERSISTENT_STORAGE_BLKID_FLAG}="1"
+```
+
+Evita que `60-persistent-storage.rules` lance `blkid` sobre discos Enhanced CD (provocando lecturas 24x con errores `Sense Key 0x5 ASC=0x64` durante minutos).
+
+## Arquitectura de `cdda_engine.c`
+
+- **Ring buffer en RAM**: `RING_BUFFER_SECTORS = 7500` (~17.6 MB, ~100 s de audio CDDA `44.1 kHz / 16-bit / estéreo`).
+- **Histéresis de rellenado (`refill_hold`)**: Como el firmware del `GT30N` fija un mínimo de lectura de `10.0x`, el lector llena el buffer hasta el `85%` y detiene las lecturas hasta bajar al `20%`, permitiendo que el motor baje revoluciones de forma natural.
+- En pausa con `>= 10%` en buffer, el hilo lector permanece inactivo.
+- Comprobaciones de extracción `is_disc_removed_fd` espaciadas (~5 s en pausa, ~3 s al drenar EOF).
+- **Enhanced CD / Mixed-Mode**: Se filtran pistas con `CDROM_DATA_TRACK`. Si hay pistas de datos finales y `CDROMMULTISESSION` (`CDROM_LBA`) confirma `ms.xa_flag != 0 && ms.addr.lba == first_trailing_data_lba && first_trailing_data_lba > 11400`, se restan `11400` sectores al `leadout_lba`. El fallback `cd-info` en `src/cd_monitor.rs` aplica la misma regla.
+- **Salida bit-perfect**: `cdda_engine.c` intenta abrir `hw:<card>,0` directamente (por ejemplo `hw:AUDIO,0`) con `snd_pcm_hw_params_set_rate_resample(..., 0)` para omitir `plug` por completo, cayendo a `plughw:<card>` solo si `hw:` falla. Emite PCM 16-bit 44.1 kHz estéreo (alineación MSB exacta `<< 16` en contenedor `S32_LE`) cuando `vol_l >= 100 && vol_r >= 100 && !mute_l && !mute_r`.
+
+## Apertura de Bandeja (`eject`)
+
+- `/etc/sysctl.d/99-cdplayer-cdrom.conf` fija `dev.cdrom.lock = 0` para que el kernel no vuelva a bloquear la puerta al abrir `/dev/sr0`.
+- `src/hardware.rs::eject_cd_tray()` espera `80 ms` si estaba reproduciendo (estabilización de `Initio 13fd:0840`), abre `/dev/sr0` con `O_NONBLOCK`, ejecuta `CDROM_LOCKDOOR(0)` + `CDROMEJECT (0x5309)` con hasta 2 intentos, y como respaldo usa exclusivamente `eject -m -r` (sin desmontaje ni `-s` SCSI). `POST /api/eject` espera el resultado y refresca `last_eject_time` al finalizar.
+
+## MusicBrainz y Portadas
+
+- `src/musicbrainz.rs` suma `+150` frames de pre-gap a los offsets y al `leadout_lba`.
+- Si el CD no tiene CD-TEXT, `auto_enrich_musicbrainz()` consulta `https://musicbrainz.org/ws/2/discid/-?toc=...&fmt=json&inc=artist-credits+recordings`, selecciona el lanzamiento con menor `duration_diff` (`<= max(15, num_tracks * 4)`), adjunta portada de `coverartarchive.org/release/{id}/front-250` y dispara la descarga de letra en `src/lyrics.rs`.
+
+## Verificación Rápida
+
+```bash
+gcc -Wall -Wextra -fsyntax-only cdda_engine.c
+ssh root@192.168.0.212 'udevadm test /sys/block/sr0 2>&1 | grep -E "UDEV_DISABLE_PERSISTENT_STORAGE_BLKID_FLAG|blkid"'
+ssh root@192.168.0.212 'dmesg -T | tail -n 25'
+```

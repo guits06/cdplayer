@@ -674,62 +674,44 @@ static void* reader_thread_func(void* arg) {
     return NULL;
 }
 
-static void* player_thread_func(void* arg) {
-    (void)arg;
+static int open_and_configure_cdda_pcm(
+    const char* dev_name,
+    snd_pcm_t** out_pcm,
+    bool* out_need_s32,
+    int* out_err
+) {
     snd_pcm_t* pcm = NULL;
-    int err = 0;
-
-    const char* dev_name = (g_engine.alsa_device[0] != '\0') ? g_engine.alsa_device : "default";
-
-    if ((err = snd_pcm_open(&pcm, dev_name, SND_PCM_STREAM_PLAYBACK, 0)) < 0) {
-        fprintf(stderr, "[cdda_engine] snd_pcm_open('%s') failed: %s (%d)\n", dev_name, snd_strerror(err), err);
-        fflush(stderr);
-        pthread_mutex_lock(&g_engine.state_mutex);
-        if (err == -ENOENT || err == -ENODEV || err == -EBUSY) {
-            snprintf(g_engine.error_msg, sizeof(g_engine.error_msg),
-                     "DAC SMSL SU-1 no disponible (comprueba entrada USB en el DAC): %s", snd_strerror(err));
-            g_engine.state = -3;
-        } else {
-            snprintf(g_engine.error_msg, sizeof(g_engine.error_msg), "ALSA open error (%s): %s", dev_name, snd_strerror(err));
-            g_engine.state = -1;
-        }
-        pthread_mutex_unlock(&g_engine.state_mutex);
-        pthread_mutex_lock(&g_engine.ring.mutex);
-        g_engine.stop_requested = true;
-        pthread_cond_broadcast(&g_engine.ring.not_full);
-        pthread_mutex_unlock(&g_engine.ring.mutex);
-        return NULL;
+    int err = snd_pcm_open(&pcm, dev_name, SND_PCM_STREAM_PLAYBACK, 0);
+    if (err < 0) {
+        *out_err = err;
+        return err;
     }
 
-    // Try native S16_LE first (Red Book CD standard: 16-bit 44.1 kHz stereo)
     bool need_s32 = false;
     snd_pcm_hw_params_t* hw_params;
     snd_pcm_hw_params_alloca(&hw_params);
     snd_pcm_hw_params_any(pcm, hw_params);
+    (void)snd_pcm_hw_params_set_rate_resample(pcm, hw_params, 0);
     snd_pcm_hw_params_set_access(pcm, hw_params, SND_PCM_ACCESS_RW_INTERLEAVED);
 
+    // Try native S16_LE first (Red Book CD standard: 16-bit 44.1 kHz stereo)
     if (snd_pcm_hw_params_set_format(pcm, hw_params, SND_PCM_FORMAT_S16_LE) < 0) {
         // Fallback: S32_LE (supported by high-end DACs like SMSL SU-1)
         if (snd_pcm_hw_params_set_format(pcm, hw_params, SND_PCM_FORMAT_S32_LE) < 0) {
-            fprintf(stderr, "[cdda_engine] No compatible ALSA audio format for '%s'\n", dev_name);
-            fflush(stderr);
-            pthread_mutex_lock(&g_engine.state_mutex);
-            snprintf(g_engine.error_msg, sizeof(g_engine.error_msg), "No compatible ALSA audio format");
-            g_engine.state = -1;
-            pthread_mutex_unlock(&g_engine.state_mutex);
-            pthread_mutex_lock(&g_engine.ring.mutex);
-            g_engine.stop_requested = true;
-            pthread_cond_broadcast(&g_engine.ring.not_full);
-            pthread_mutex_unlock(&g_engine.ring.mutex);
             snd_pcm_close(pcm);
-            return NULL;
+            *out_err = -EINVAL;
+            return -EINVAL;
         }
         need_s32 = true;
     }
 
     snd_pcm_hw_params_set_channels(pcm, hw_params, 2);
     unsigned int rate = 44100;
-    snd_pcm_hw_params_set_rate_near(pcm, hw_params, &rate, 0);
+    if ((err = snd_pcm_hw_params_set_rate_near(pcm, hw_params, &rate, 0)) < 0 || rate != 44100) {
+        snd_pcm_close(pcm);
+        *out_err = (err < 0) ? err : -EINVAL;
+        return *out_err;
+    }
 
     // Buffer parameters: 2048 frames period (~46ms), 16384 frames buffer (~370ms)
     snd_pcm_uframes_t buffer_frames = 16384;
@@ -738,21 +720,72 @@ static void* player_thread_func(void* arg) {
     snd_pcm_hw_params_set_period_size_near(pcm, hw_params, &period_frames, 0);
 
     if ((err = snd_pcm_hw_params(pcm, hw_params)) < 0) {
-        fprintf(stderr, "[cdda_engine] ALSA hw_params error for '%s': %s\n", dev_name, snd_strerror(err));
-        fflush(stderr);
-        pthread_mutex_lock(&g_engine.state_mutex);
-        snprintf(g_engine.error_msg, sizeof(g_engine.error_msg), "ALSA hw_params error: %s", snd_strerror(err));
-        g_engine.state = -1;
-        pthread_mutex_unlock(&g_engine.state_mutex);
-        pthread_mutex_lock(&g_engine.ring.mutex);
-        g_engine.stop_requested = true;
-        pthread_cond_broadcast(&g_engine.ring.not_full);
-        pthread_mutex_unlock(&g_engine.ring.mutex);
         snd_pcm_close(pcm);
-        return NULL;
+        *out_err = err;
+        return err;
     }
 
-    snd_pcm_prepare(pcm);
+    if ((err = snd_pcm_prepare(pcm)) < 0) {
+        snd_pcm_close(pcm);
+        *out_err = err;
+        return err;
+    }
+
+    *out_pcm = pcm;
+    *out_need_s32 = need_s32;
+    *out_err = 0;
+    return 0;
+}
+
+static void* player_thread_func(void* arg) {
+    (void)arg;
+    snd_pcm_t* pcm = NULL;
+    bool need_s32 = false;
+    int err = 0;
+
+    const char* dev_name = (g_engine.alsa_device[0] != '\0') ? g_engine.alsa_device : "default";
+    char hw_cand[96] = {0};
+    const char* chosen_dev = dev_name;
+
+    // Prefer direct hw:<card>,0 over plughw:<card> to completely bypass ALSA plug conversion
+    if (strncmp(dev_name, "plughw:", 7) == 0 && dev_name[7] != '\0' && strchr(dev_name + 7, ',') == NULL) {
+        snprintf(hw_cand, sizeof(hw_cand), "hw:%.80s,0", dev_name + 7);
+        if (open_and_configure_cdda_pcm(hw_cand, &pcm, &need_s32, &err) == 0) {
+            chosen_dev = hw_cand;
+        } else {
+            fprintf(stderr, "[cdda_engine] Direct '%s' unavailable (%s); falling back to '%s'\n",
+                    hw_cand, snd_strerror(err), dev_name);
+            fflush(stderr);
+        }
+    }
+
+    if (!pcm) {
+        if (open_and_configure_cdda_pcm(dev_name, &pcm, &need_s32, &err) < 0) {
+            fprintf(stderr, "[cdda_engine] ALSA open/config('%s') failed: %s (%d)\n",
+                    dev_name, snd_strerror(err), err);
+            fflush(stderr);
+            pthread_mutex_lock(&g_engine.state_mutex);
+            if (err == -ENOENT || err == -ENODEV || err == -EBUSY) {
+                snprintf(g_engine.error_msg, sizeof(g_engine.error_msg),
+                         "DAC SMSL SU-1 no disponible (comprueba entrada USB en el DAC): %s", snd_strerror(err));
+                g_engine.state = -3;
+            } else {
+                snprintf(g_engine.error_msg, sizeof(g_engine.error_msg), "ALSA open/config error (%s): %s",
+                         dev_name, snd_strerror(err));
+                g_engine.state = -1;
+            }
+            pthread_mutex_unlock(&g_engine.state_mutex);
+            pthread_mutex_lock(&g_engine.ring.mutex);
+            g_engine.stop_requested = true;
+            pthread_cond_broadcast(&g_engine.ring.not_full);
+            pthread_mutex_unlock(&g_engine.ring.mutex);
+            return NULL;
+        }
+    }
+
+    fprintf(stderr, "[cdda_engine] ALSA abierto: %s (%s, 44100 Hz)\n",
+            chosen_dev, need_s32 ? "S32_LE bit-perfect <<16" : "S16_LE nativo");
+    fflush(stderr);
 
     pthread_mutex_lock(&g_engine.state_mutex);
     g_engine.state = 1; // Playing

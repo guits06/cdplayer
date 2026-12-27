@@ -2,70 +2,65 @@
 name: rpi-cdplayer-deploy
 description: >-
   Builds, validates, deploys, restarts, and smoke-tests the cdplayer Rust/C backend
-  on the Raspberry Pi (root@192.168.0.212:/home/guille/cdplayer). Use this skill
-  whenever compiling, copying code to the Pi, restarting cdplayer.service, checking
-  deployment logs, or verifying live HTTP endpoints.
+  and native C++ touch panel on the Raspberry Pi (root@192.168.0.212). Use this
+  skill whenever compiling, copying code to the Pi, restarting cdplayer.service
+  or cdpanel.service, checking deployment logs, or verifying live HTTP endpoints.
 ---
 
-# Raspberry Pi `cdplayer` Deploy & Verification
+# Raspberry Pi `cdplayer` & `cdpanel` Deploy & Verification
 
 Target host: `root@192.168.0.212`
-Remote directory: `/home/guille/cdplayer`
-Systemd unit: `/etc/systemd/system/cdplayer.service` (runs `/home/guille/cdplayer/target/release/cdplayer`, logs stdout/stderr to `/home/guille/cdplayer/main.log`, `CPUAffinity=2 3`, `Nice=-10`, `LimitRTPRIO=99`).
-Companion panel unit: `cdpanel.service` (`/home/guille/panel/cdpanel`).
+Backend directory: `/home/guille/cdplayer` (`cdplayer.service`, logs to `/home/guille/cdplayer/main.log`, `CPUAffinity=2 3`, `Nice=-10`, `LimitRTPRIO=99`).
+Touch panel directory: `/home/guille/panel` (`cdpanel.service`, `SDL_VIDEODRIVER=kmsdrm`, `CPUAffinity=1`, `Nice=10`).
+Reference doc: [docs/DEPLOYMENT_AND_SERVICES.md](../../../docs/DEPLOYMENT_AND_SERVICES.md).
 
-## Workflow
+## Workflow (Local Cross-Compile Only — ZERO Compilation on Pi SD)
 
-### 1. Local Validation
-Run before copying anything to the Pi (skip Cargo only if `cargo` is not installed locally, and state that explicitly):
+> **MANDATORY**: Never run `cargo`, `rustc`, `gcc`, `g++`, or `make` on the Raspberry Pi. Compiling on the SD card wears/corrupts it quickly. All ARM64 binaries are compiled locally using `clang`/`lld` against the read-only Pi sysroot at `/opt/rpi-sysroot` and verified against Debian Trixie `GLIBC <= 2.41`.
+
+### 1. First-Time / After-APT Sysroot Sync (Read-Only on Pi)
 ```bash
-gcc -Wall -Wextra -fsyntax-only cdda_engine.c
-export PATH="$HOME/.cargo/bin:$PATH"
-cargo check
-cargo build --release
+./scripts/sync-rpi-sysroot.sh
 ```
-Expect exit code `0` and zero warnings.
+Reads `/lib/aarch64-linux-gnu`, `/usr/lib/aarch64-linux-gnu`, `/usr/lib/gcc/aarch64-linux-gnu/14`, and `/usr/include` into `/opt/rpi-sysroot` and converts absolute symlinks to relative ones.
 
-### 2. Sync Sources to the Pi
-Copy only modified source files with `scp` or `rsync` — **never** overwrite `target/`, `.git/`, `main.log`, runtime `.so`/binaries, or `touch-panel/config.json`:
+### 2. Local Validation & ARM64 Cross-Compilation
 ```bash
-rsync -av --checksum \
-  --include='cdda_engine.c' \
-  --include='cdda_engine.h' \
-  --include='build.rs' \
-  --include='Cargo.toml' \
-  --include='Cargo.lock' \
-  --include='src/***' \
-  --exclude='*' \
-  ./ root@192.168.0.212:/home/guille/cdplayer/
+./scripts/build-rpi.sh
 ```
-(Add `modules/` sources or web assets explicitly when modified.)
+This script:
+1. Runs `gcc -Wall -Wextra -fsyntax-only cdda_engine.c` and host `cargo test`.
+2. Cross-compiles `cdplayer` and `rpi_audio_receiver` (`--release --target aarch64-unknown-linux-gnu`) using `scripts/rpi-clang.sh` + `llvm-ar` + `lld`, and strips with `llvm-strip`.
+3. Cross-compiles `touch-panel/cdpanel.cpp` -> `touch-panel/cdpanel.arm64` (`-O3 -Wall -Wextra -std=c++17`) using `scripts/rpi-clang++.sh` and strips with `llvm-strip`.
+4. Verifies `file` (`ARM aarch64`) and `readelf -V` (max `GLIBC_ <= 2.41`).
 
-### 3. Build on the Pi
-```bash
-ssh root@192.168.0.212 'cd /home/guille/cdplayer && export PATH="/home/guille/.cargo/bin:/root/.cargo/bin:$PATH" && cargo build --release -j 2'
-```
-Incremental builds on the Pi typically take 4–6 minutes; run asynchronously with a timeout around 420 s.
+Expect exit code `0` and zero code warnings.
 
-### 4. Stop, Strip, Restart
+### 3. Deploy Pre-Built Binaries (Atomic Swap)
 ```bash
-ssh root@192.168.0.212 'systemctl stop cdplayer.service && strip /home/guille/cdplayer/target/release/cdplayer && systemctl start cdplayer.service && systemctl is-active cdplayer.service'
+./scripts/deploy-rpi.sh          # builds locally and deploys
+./scripts/deploy-rpi.sh --skip-build  # deploys already-built binaries
 ```
+Copies only stripped binaries (`cdplayer.new`, `cdpanel.new`), static web assets (`index.html`, `app.js`, `style.css`, `visualizer.html`), and `docs/`, then atomically stops/swaps/starts `cdplayer.service` and `cdpanel.service`. Never overwrites `main.log`, `.git/`, or `/home/guille/panel/config.json`.
 
 ### 5. Live Smoke Tests
-Note: `jq` is not installed on the Pi — format JSON with `python3 -m json.tool` on the Pi or pipe to local `jq`.
+Note: `jq` is not installed on the Pi — format JSON with `python3 -m json.tool`.
 ```bash
 ssh root@192.168.0.212 '
   curl -sf http://127.0.0.1:8000/api/status | python3 -m json.tool
+  curl -sf http://127.0.0.1:8000/api/lyrics | python3 -m json.tool
   curl -sf http://127.0.0.1:8000/api/interfaces | python3 -m json.tool
-  curl -sf http://127.0.0.1:8000/api/modules | python3 -m json.tool
+  curl -s -o /dev/null -w "8000=%{http_code}\n" http://127.0.0.1:8000/
+  curl -s -o /dev/null -w "8001=%{http_code}\n" http://127.0.0.1:8001/
+  ps -eo pid,psr,ni,pcpu,pmem,comm | grep -E "cdpanel|cdplayer|bluealsa"
   tail -n 30 /home/guille/cdplayer/main.log
-  journalctl -u cdplayer -n 20 --no-pager
+  journalctl -u cdpanel -n 20 --no-pager
 '
 ```
 Verify:
-- `cdplayer.service` is `active`.
-- `/api/status` returns valid JSON with expected `dac_name`, `bit_perfect`, `state`, and empty `error_message`.
+- `cdplayer.service`, `cdpanel.service`, `bluealsa.service` are `active`.
+- `/api/status` returns valid JSON with expected `dac_name`, `bit_perfect`, `state`, empty `error_message`, and no removed `modules`/`study_*`/`voip_*` fields.
+- `/api/lyrics` returns valid JSON.
 - Both port `8000` (`index.html`) and port `8001` (`visualizer.html`) respond HTTP `200`.
 
 ### 6. Git Discipline

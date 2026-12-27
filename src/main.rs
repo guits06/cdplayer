@@ -2,7 +2,7 @@ mod bluetooth;
 mod cd_monitor;
 mod cdda_ffi;
 mod hardware;
-mod modules;
+mod lyrics;
 mod musicbrainz;
 mod pc_audio;
 mod pc_audio_ffi;
@@ -13,7 +13,7 @@ mod state;
 use bluetooth::BluetoothController;
 use cd_monitor::spawn_cd_insertion_monitor;
 use hardware::{get_cd_device, refresh_usb_dac, sync_external_volume};
-use modules::ModuleManager;
+use lyrics::LyricsManager;
 use playback::stop_playback_unsafe;
 use server::{create_router, AppContext};
 use state::PlayerState;
@@ -78,11 +78,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // 5. Initialize shared state, modules, and bluetooth
+    // 5. Initialize shared state, lyrics manager, and bluetooth controller
     let state = Arc::new(RwLock::new(PlayerState::new()));
-    let modules_dir = env::current_dir()?.join("modules");
-    let modules = Arc::new(ModuleManager::new(modules_dir));
-    let bluetooth = Arc::new(BluetoothController::new(state.clone()));
+    let lyrics = Arc::new(LyricsManager::new());
+    lyrics.clear().await;
+    let bluetooth = Arc::new(BluetoothController::new(state.clone(), lyrics.clone()));
 
     // Initial DAC and ALSA volume sync
     let dac_name = {
@@ -92,13 +92,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     sync_external_volume(100, 100, false, false, &dac_name);
 
     // 6. Spawn CD insertion monitor & PC Audio TCP/UDP auto-connect control server
-    spawn_cd_insertion_monitor(state.clone(), bluetooth.clone(), modules.clone());
-    pc_audio::spawn_pc_control_server(state.clone(), modules.clone(), bluetooth.clone());
+    spawn_cd_insertion_monitor(state.clone(), bluetooth.clone(), lyrics.clone());
+    pc_audio::spawn_pc_control_server(state.clone(), lyrics.clone());
 
     // 7. Setup Web Servers
     let ctx_8000 = AppContext {
         state: state.clone(),
-        modules: modules.clone(),
+        lyrics: lyrics.clone(),
         bluetooth: bluetooth.clone(),
         default_file: "index.html",
     };
@@ -106,7 +106,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let ctx_8001 = AppContext {
         state: state.clone(),
-        modules: modules.clone(),
+        lyrics: lyrics.clone(),
         bluetooth: bluetooth.clone(),
         default_file: "visualizer.html",
     };
@@ -161,6 +161,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Cleanup on exit
     stop_playback_unsafe(state.clone()).await;
+    lyrics.clear().await;
     unsafe {
         pc_audio_ffi::pc_audio_close();
         cdda_ffi::cdda_close();

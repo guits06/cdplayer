@@ -11,6 +11,7 @@ use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
+pub const CDROMEJECT: libc::c_ulong = 0x5309;
 pub const CDROM_SELECT_SPEED: libc::c_ulong = 0x5322;
 pub const CDROM_DRIVE_STATUS: libc::c_ulong = 0x5326;
 pub const CDROM_LOCKDOOR: libc::c_ulong = 0x5329;
@@ -75,6 +76,76 @@ pub fn set_drive_speed(speed: i32) {
     let _ = Command::new("setcd")
         .args(["-x", &speed.to_string(), &dev])
         .output();
+}
+
+pub fn eject_cd_tray(was_playing: bool) -> Result<(), String> {
+    let dev = get_cd_device();
+    if !Path::new(&dev).exists() {
+        return Err(format!("Unidad óptica no encontrada: {}", dev));
+    }
+
+    if was_playing {
+        // Give the Initio 13fd:0840 bridge a brief settle window after closing cd_fd
+        thread::sleep(Duration::from_millis(80));
+    }
+
+    let mut last_err = String::new();
+    for attempt in 1..=2 {
+        match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&dev)
+        {
+            Ok(file) => {
+                let fd = file.as_raw_fd();
+                unsafe {
+                    libc::ioctl(fd, CDROM_LOCKDOOR, 0 as libc::c_ulong);
+                }
+                thread::sleep(Duration::from_millis(25));
+                let ret = unsafe { libc::ioctl(fd, CDROMEJECT, 0 as libc::c_ulong) };
+                if ret == 0 {
+                    tracing::info!(
+                        "[Optical] Bandeja abierta via CDROMEJECT ({}, intento {})",
+                        dev,
+                        attempt
+                    );
+                    return Ok(());
+                }
+                let os_err = std::io::Error::last_os_error();
+                last_err = format!("CDROMEJECT fallo en {}: {}", dev, os_err);
+                tracing::warn!("[Optical] {} (intento {})", last_err, attempt);
+            }
+            Err(e) => {
+                last_err = format!("No se pudo abrir {}: {}", dev, e);
+                tracing::warn!("[Optical] {} (intento {})", last_err, attempt);
+            }
+        }
+        if attempt < 2 {
+            thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    // Userspace fallback: strictly -m (no unmount stall) and -r (CD-ROM ioctl only, NEVER -s SCSI)
+    match Command::new("eject").args(["-m", "-r", &dev]).output() {
+        Ok(out) if out.status.success() => {
+            tracing::info!("[Optical] Bandeja abierta via eject -m -r {}", dev);
+            Ok(())
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let msg = format!(
+                "eject -m -r {} falló ({}): {} (prev: {})",
+                dev, out.status, stderr, last_err
+            );
+            tracing::error!("[Optical] {}", msg);
+            Err(msg)
+        }
+        Err(e) => {
+            let msg = format!("Error ejecutando eject -m -r {}: {} (prev: {})", dev, e, last_err);
+            tracing::error!("[Optical] {}", msg);
+            Err(msg)
+        }
+    }
 }
 
 pub fn check_cd_inserted(current_presence: bool) -> bool {

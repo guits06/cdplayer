@@ -617,9 +617,10 @@ static void* net_worker_func(void* arg) {
                 continue;
             }
 
-            /* 3.2 PI -> PC: "0" = free, "1" = busy */
+            /* 3.2 PI -> PC: "0" = free, "1 [reason]" = busy/unavailable */
             if (line[0] != '0') {
-                if (g_cfg.verbose) fprintf(stderr, "[sender] Pi ocupada (%s). Reintentando en %ds.\n", line, g_cfg.retry_interval_sec);
+                fprintf(stderr, "[sender] Raspberry Pi no disponible (%s). Reintentando en %ds.\n", line, g_cfg.retry_interval_sec);
+                fflush(stderr);
                 close(tcp_fd);
                 tcp_fd = -1;
                 retry_deadline_us = now_us() + (uint64_t)g_cfg.retry_interval_sec * 1000000ULL;
@@ -640,7 +641,8 @@ static void* net_worker_func(void* arg) {
 
             unsigned int udp_port = 0;
             if (sscanf(line, "PORT %u", &udp_port) != 1 || udp_port == 0 || udp_port > 65535) {
-                if (g_cfg.verbose) fprintf(stderr, "[sender] Pi rechazó REQ_PORT (%s). Reintentando en %ds.\n", line, g_cfg.retry_interval_sec);
+                fprintf(stderr, "[sender] Raspberry Pi no disponible / REQ_PORT rechazado (%s). Reintentando en %ds.\n", line, g_cfg.retry_interval_sec);
+                fflush(stderr);
                 close(tcp_fd);
                 tcp_fd = -1;
                 retry_deadline_us = now_us() + (uint64_t)g_cfg.retry_interval_sec * 1000000ULL;
@@ -761,11 +763,33 @@ static void* net_worker_func(void* arg) {
                 (void)send(udp_fd, ping, sizeof(ping), 0);
             }
 
-            /* Drain non-blocking TCP replies (detect remote disconnect / preemption) */
+            /* Drain non-blocking TCP replies (detect remote disconnect / UNAVAILABLE / preemption) */
             struct pollfd tpfd = { .fd = tcp_fd, .events = POLLIN, .revents = 0 };
             if (poll(&tpfd, 1, 0) > 0) {
-                char drain[128];
-                ssize_t rn = recv(tcp_fd, drain, sizeof(drain), MSG_DONTWAIT);
+                char drain[256];
+                ssize_t rn = recv(tcp_fd, drain, sizeof(drain) - 1U, MSG_DONTWAIT);
+                if (rn > 0) {
+                    drain[rn] = '\0';
+                    const char* msg = strstr(drain, "UNAVAILABLE");
+                    if (msg != NULL) {
+                        char clean[192];
+                        size_t ci = 0;
+                        while (msg[ci] != '\0' && msg[ci] != '\n' && msg[ci] != '\r' && ci + 1U < sizeof(clean)) {
+                            clean[ci] = msg[ci];
+                            ci++;
+                        }
+                        clean[ci] = '\0';
+                        fprintf(stderr, "[sender] Raspberry Pi no disponible (%s). Desconectando...\n", clean);
+                        fflush(stderr);
+                        close(udp_fd);
+                        close(tcp_fd);
+                        udp_fd = tcp_fd = -1;
+                        preroll_w = preroll_count = 0;
+                        retry_deadline_us = now_us() + (uint64_t)g_cfg.retry_interval_sec * 1000000ULL;
+                        st = (now_us() - last_audio_us < 1500000ULL) ? ST_RETRY_WAIT : ST_IDLE;
+                        continue;
+                    }
+                }
                 if (rn == 0 || (rn < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
                     if (g_cfg.verbose) fprintf(stderr, "[sender] Pi cerró la sesión de control.\n");
                     close(udp_fd);

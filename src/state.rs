@@ -20,48 +20,6 @@ pub struct AudioInterface {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ModuleWebConfig {
-    pub enabled: bool,
-    pub port: u16,
-    pub label: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ModuleUiConfig {
-    pub slot: Option<String>,
-    pub html: Option<String>,
-    pub js: Option<String>,
-    pub css: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ModuleInfo {
-    pub id: String,
-    pub name: String,
-    pub version: String,
-    pub description: String,
-    pub author: String,
-    pub icon: String,
-    pub capabilities: Vec<String>,
-    pub enabled: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub service: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub web: Option<ModuleWebConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ui: Option<ModuleUiConfig>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ModuleUiData {
-    pub id: String,
-    pub slot: String,
-    pub html: String,
-    pub js: String,
-    pub css: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlayerStateSnapshot {
     pub state: String,
     pub current_track: i32,
@@ -85,19 +43,11 @@ pub struct PlayerStateSnapshot {
     pub bt_status: String,
     pub bt_duration: f64,
     pub bt_elapsed: f64,
-    pub study_mode_active: bool,
-    pub study_lofi_active: bool,
-    pub study_whitenoise_active: bool,
-    pub aux_volume: i32,
     pub vol_l: i32,
     pub vol_r: i32,
     pub mute_l: bool,
     pub mute_r: bool,
     pub bit_perfect: bool,
-    pub voip_module_enabled: bool,
-    pub study_module_enabled: bool,
-    pub capabilities: Vec<String>,
-    pub modules: Vec<ModuleInfo>,
 }
 
 #[allow(dead_code)]
@@ -141,13 +91,6 @@ pub struct PlayerState {
     pub bt_duration: f64,
     pub bt_elapsed: f64,
 
-    // Study mode
-    pub study_mode_active: bool,
-    pub study_lofi_active: bool,
-    pub study_whitenoise_active: bool,
-    pub aux_volume: i32,
-    pub study_bg_current: String,
-
     // Volumes and mutes
     pub vol_l: i32,
     pub vol_r: i32,
@@ -157,7 +100,6 @@ pub struct PlayerState {
     // Subprocess handles (if any)
     pub fallback_p_read: Option<std::process::Child>,
     pub fallback_p_play: Option<std::process::Child>,
-    pub study_audio_proc: Option<std::process::Child>,
 }
 
 impl PlayerState {
@@ -201,12 +143,6 @@ impl PlayerState {
             bt_duration: 0.0,
             bt_elapsed: 0.0,
 
-            study_mode_active: false,
-            study_lofi_active: false,
-            study_whitenoise_active: false,
-            aux_volume: 80,
-            study_bg_current: String::new(),
-
             vol_l: 100,
             vol_r: 100,
             mute_l: false,
@@ -214,22 +150,29 @@ impl PlayerState {
 
             fallback_p_read: None,
             fallback_p_play: None,
-            study_audio_proc: None,
         }
     }
 
-    pub fn snapshot(
-        &self,
-        modules: Vec<ModuleInfo>,
-        active_caps: Vec<String>,
-        has_voip: bool,
-        has_study: bool,
-    ) -> PlayerStateSnapshot {
-        let cur_dur = if self.current_track > 0 && (self.current_track as usize) <= self.tracks.len() {
-            self.tracks[(self.current_track - 1) as usize].duration as f64
+    pub fn current_track_lyrics_meta(&self) -> (String, String, String, f64) {
+        if let Some(tr) = self.tracks.iter().find(|t| t.track == self.current_track) {
+            let artist = if !tr.artist.trim().is_empty() {
+                tr.artist.clone()
+            } else {
+                self.album_artist.clone()
+            };
+            (artist, tr.title.clone(), self.album_title.clone(), tr.duration as f64)
         } else {
-            0.0
-        };
+            (String::new(), String::new(), self.album_title.clone(), 0.0)
+        }
+    }
+
+    pub fn snapshot(&self) -> PlayerStateSnapshot {
+        let cur_dur = self
+            .tracks
+            .iter()
+            .find(|t| t.track == self.current_track)
+            .map(|t| t.duration as f64)
+            .unwrap_or(0.0);
 
         let mut elapsed = (self.bytes_played as f64) / 176400.0;
         if self.state == "playing" && self.fallback_p_play.is_some() {
@@ -266,19 +209,11 @@ impl PlayerState {
             bt_status: self.bt_status.clone(),
             bt_duration: self.bt_duration,
             bt_elapsed: self.bt_elapsed,
-            study_mode_active: self.study_mode_active,
-            study_lofi_active: self.study_lofi_active,
-            study_whitenoise_active: self.study_whitenoise_active,
-            aux_volume: self.aux_volume,
             vol_l: self.vol_l,
             vol_r: self.vol_r,
             mute_l: self.mute_l,
             mute_r: self.mute_r,
             bit_perfect,
-            voip_module_enabled: has_voip,
-            study_module_enabled: has_study,
-            capabilities: active_caps,
-            modules,
         }
     }
 }

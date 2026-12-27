@@ -1,13 +1,15 @@
 use crate::bluetooth::BluetoothController;
 use crate::cd_monitor::get_track_list;
-use crate::hardware::{get_audio_interfaces, get_cd_device, refresh_usb_dac, sync_external_volume};
-use crate::modules::ModuleManager;
+use crate::hardware::{
+    eject_cd_tray, get_audio_interfaces, get_cd_device, refresh_usb_dac, sync_external_volume,
+};
+use crate::lyrics::LyricsManager;
 use crate::musicbrainz::query_musicbrainz;
-use crate::playback::{pause_playback, resume_playback, start_playback_unsafe, stop_playback_unsafe};
 use crate::pc_audio::{start_pc_audio_receiver, stop_pc_audio_receiver};
+use crate::playback::{pause_playback, resume_playback, start_playback_unsafe, stop_playback_unsafe};
 use crate::state::PlayerState;
 use axum::{
-    extract::{Path as AxumPath, Request, State},
+    extract::{Request, State},
     http::{header, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, options, post},
@@ -24,7 +26,7 @@ use tokio::sync::RwLock;
 #[derive(Clone)]
 pub struct AppContext {
     pub state: Arc<RwLock<PlayerState>>,
-    pub modules: Arc<ModuleManager>,
+    pub lyrics: Arc<LyricsManager>,
     pub bluetooth: Arc<BluetoothController>,
     pub default_file: &'static str,
 }
@@ -35,16 +37,13 @@ pub fn create_router(ctx: AppContext) -> Router {
         .route("/api/status", get(handle_get_status))
         .route("/api/interfaces", get(handle_get_interfaces))
         .route("/api/volume", get(handle_get_volume))
-        .route("/api/modules", get(handle_get_modules))
-        .route("/api/modules/:id/ui", get(handle_get_module_ui))
+        .route("/api/lyrics", get(handle_get_lyrics))
         .route("/api/tracks", get(handle_get_tracks))
         .route("/api/play", get(handle_get_play))
         .route("/api/pause", get(handle_get_pause))
         .route("/api/resume", get(handle_get_resume))
         .route("/api/stop", get(handle_get_stop))
         .route("/api/lookup", get(handle_get_lookup))
-        .route("/api/study/status", get(handle_study_status))
-        .route("/api/study/backgrounds", get(handle_study_backgrounds))
         // API POST
         .route("/api/speedtest", post(handle_post_speedtest))
         .route("/api/volume/reset", post(handle_post_volume_reset))
@@ -60,9 +59,6 @@ pub fn create_router(ctx: AppContext) -> Router {
         .route("/api/select_interface", post(handle_post_select_interface))
         .route("/api/pc_audio/enable", post(handle_post_pc_audio_enable))
         .route("/api/pc_audio/disable", post(handle_post_pc_audio_disable))
-        .route("/api/modules/toggle", post(handle_post_modules_toggle))
-        .route("/api/modules/:id/toggle", post(handle_post_module_id_toggle))
-        .route("/api/modules/voip", post(handle_post_modules_voip))
         .route("/api/bluetooth/mode", post(handle_post_bluetooth_mode))
         .route("/api/bluetooth/enable", post(handle_post_bluetooth_enable))
         .route("/api/bluetooth/disable", post(handle_post_bluetooth_disable))
@@ -77,13 +73,6 @@ pub fn create_router(ctx: AppContext) -> Router {
         .route("/api/refresh", post(handle_post_refresh))
         .route("/api/set_buffer", post(handle_post_set_buffer))
         .route("/api/set_release", post(handle_post_set_release))
-        .route("/api/study/enable", post(handle_study_enable))
-        .route("/api/study/disable", post(handle_study_disable))
-        .route("/api/study/lofi/start", post(handle_study_lofi_start))
-        .route("/api/study/lofi/stop", post(handle_study_lofi_stop))
-        .route("/api/study/whitenoise/start", post(handle_study_whitenoise_start))
-        .route("/api/study/whitenoise/stop", post(handle_study_whitenoise_stop))
-        .route("/api/study/volume", post(handle_study_volume))
         // OPTIONS fallback for CORS
         .route("/*path", options(handle_options))
         // Fallback for static files
@@ -111,17 +100,12 @@ fn json_response<T: serde::Serialize>(data: &T, status: StatusCode) -> Response 
 }
 
 async fn get_snapshot(ctx: &AppContext) -> Response {
-    let mods = ctx.modules.list_modules(false).await;
-    let caps = ctx.modules.get_active_capabilities().await;
-    let has_voip = ctx.modules.has_capability("telephony").await;
-    let has_study = ctx.modules.has_capability("study").await;
-
     let snap = {
         let mut s = ctx.state.write().await;
         if s.state == "idle" || s.state == "no_disc" || s.state == "error" {
             let _ = refresh_usb_dac(&mut s);
         }
-        s.snapshot(mods, caps, has_voip, has_study)
+        s.snapshot()
     };
 
     json_response(&snap, StatusCode::OK)
@@ -187,33 +171,9 @@ async fn handle_get_volume(State(ctx): State<AppContext>) -> Response {
     json_response(&res, StatusCode::OK)
 }
 
-async fn handle_get_modules(State(ctx): State<AppContext>) -> Response {
-    let mods = ctx.modules.list_modules(true).await;
-    let caps = ctx.modules.get_active_capabilities().await;
-    let has_voip = ctx.modules.has_capability("telephony").await;
-    let has_study = ctx.modules.has_capability("study").await;
-
-    let res = serde_json::json!({
-        "modules": mods,
-        "capabilities": caps,
-        "voip_enabled": has_voip,
-        "study_enabled": has_study
-    });
-    json_response(&res, StatusCode::OK)
-}
-
-async fn handle_get_module_ui(
-    State(ctx): State<AppContext>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
-    if let Some(ui_data) = ctx.modules.get_module_ui(&id).await {
-        json_response(&ui_data, StatusCode::OK)
-    } else {
-        json_response(
-            &serde_json::json!({"error": "No UI available for module"}),
-            StatusCode::NOT_FOUND,
-        )
-    }
+async fn handle_get_lyrics(State(ctx): State<AppContext>) -> Response {
+    let snap = ctx.lyrics.snapshot().await;
+    json_response(&snap, StatusCode::OK)
 }
 
 async fn handle_get_tracks(State(ctx): State<AppContext>) -> Response {
@@ -225,10 +185,9 @@ async fn handle_get_tracks(State(ctx): State<AppContext>) -> Response {
     if !has_tracks && cur_state != "no_disc" {
         let sr1 = ctx.state.clone();
         let sr2 = ctx.state.clone();
+        let ly = ctx.lyrics.clone();
         tokio::spawn(async move {
-            let res = tokio::task::spawn_blocking(move || {
-                get_track_list(Some(sr1))
-            }).await;
+            let res = tokio::task::spawn_blocking(move || get_track_list(Some(sr1), Some(ly))).await;
             if let Ok((t, _, _, _, _)) = res {
                 if !t.is_empty() {
                     let mut s = sr2.write().await;
@@ -265,7 +224,7 @@ async fn handle_get_play(State(ctx): State<AppContext>, req: Request) -> Respons
     start_playback_unsafe(
         ctx.state.clone(),
         Some(ctx.bluetooth.clone()),
-        Some(ctx.modules.clone()),
+        Some(ctx.lyrics.clone()),
         tr,
         seek_time,
     )
@@ -282,7 +241,7 @@ async fn handle_get_resume(State(ctx): State<AppContext>) -> Response {
     resume_playback(
         ctx.state.clone(),
         Some(ctx.bluetooth.clone()),
-        Some(ctx.modules.clone()),
+        Some(ctx.lyrics.clone()),
     )
     .await;
     get_snapshot(&ctx).await
@@ -290,6 +249,7 @@ async fn handle_get_resume(State(ctx): State<AppContext>) -> Response {
 
 async fn handle_get_stop(State(ctx): State<AppContext>) -> Response {
     stop_playback_unsafe(ctx.state.clone()).await;
+    ctx.lyrics.clear().await;
     get_snapshot(&ctx).await
 }
 
@@ -304,41 +264,6 @@ async fn handle_get_lookup(State(ctx): State<AppContext>) -> Response {
     };
 
     let res = query_musicbrainz(&offsets, leadout, &actual_durations).await;
-    json_response(&res, StatusCode::OK)
-}
-
-async fn handle_study_status(State(ctx): State<AppContext>) -> Response {
-    let s = ctx.state.read().await;
-    let res = serde_json::json!({
-        "study_mode_active": s.study_mode_active,
-        "study_lofi_active": s.study_lofi_active,
-        "study_whitenoise_active": s.study_whitenoise_active,
-        "aux_volume": s.aux_volume,
-    });
-    json_response(&res, StatusCode::OK)
-}
-
-async fn handle_study_backgrounds(State(ctx): State<AppContext>) -> Response {
-    let bg_dir = "/home/guille/cdplayer/study_backgrounds";
-    let mut bgs = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(bg_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            let lower = name.to_lowercase();
-            if lower.ends_with(".jpg") || lower.ends_with(".jpeg") || lower.ends_with(".png") {
-                bgs.push(name);
-            }
-        }
-    }
-    bgs.sort();
-    let cur = {
-        let s = ctx.state.read().await;
-        s.study_bg_current.clone()
-    };
-    let res = serde_json::json!({
-        "backgrounds": bgs,
-        "current": cur
-    });
     json_response(&res, StatusCode::OK)
 }
 
@@ -487,7 +412,7 @@ async fn handle_post_play(State(ctx): State<AppContext>, req: Request) -> Respon
         start_playback_unsafe(
             ctx.state.clone(),
             Some(ctx.bluetooth.clone()),
-            Some(ctx.modules.clone()),
+            Some(ctx.lyrics.clone()),
             track_to_play,
             actual_seek,
         )
@@ -515,7 +440,7 @@ async fn handle_post_resume(State(ctx): State<AppContext>) -> Response {
         resume_playback(
             ctx.state.clone(),
             Some(ctx.bluetooth.clone()),
-            Some(ctx.modules.clone()),
+            Some(ctx.lyrics.clone()),
         )
         .await;
     }
@@ -528,6 +453,7 @@ async fn handle_post_stop(State(ctx): State<AppContext>) -> Response {
         ctx.bluetooth.disable().await;
     } else {
         stop_playback_unsafe(ctx.state.clone()).await;
+        ctx.lyrics.clear().await;
     }
     get_snapshot(&ctx).await
 }
@@ -564,7 +490,7 @@ async fn handle_post_prev(State(ctx): State<AppContext>) -> Response {
         start_playback_unsafe(
             ctx.state.clone(),
             Some(ctx.bluetooth.clone()),
-            Some(ctx.modules.clone()),
+            Some(ctx.lyrics.clone()),
             target,
             0.0,
         )
@@ -591,7 +517,7 @@ async fn handle_post_next(State(ctx): State<AppContext>) -> Response {
             start_playback_unsafe(
                 ctx.state.clone(),
                 Some(ctx.bluetooth.clone()),
-                Some(ctx.modules.clone()),
+                Some(ctx.lyrics.clone()),
                 nt,
                 0.0,
             )
@@ -613,7 +539,7 @@ async fn handle_post_seek(State(ctx): State<AppContext>, req: Request) -> Respon
     start_playback_unsafe(
         ctx.state.clone(),
         Some(ctx.bluetooth.clone()),
-        Some(ctx.modules.clone()),
+        Some(ctx.lyrics.clone()),
         cur_track,
         pos,
     )
@@ -642,13 +568,13 @@ async fn handle_post_select_interface(State(ctx): State<AppContext>, req: Reques
         start_playback_unsafe(
             ctx.state.clone(),
             Some(ctx.bluetooth.clone()),
-            Some(ctx.modules.clone()),
+            Some(ctx.lyrics.clone()),
             cur_track,
             curr_pos,
         )
         .await;
     } else if is_pc {
-        start_pc_audio_receiver("low".to_string(), ctx.state.clone(), ctx.modules.clone()).await;
+        start_pc_audio_receiver("low".to_string(), ctx.state.clone(), ctx.lyrics.clone()).await;
     }
 
     get_snapshot(&ctx).await
@@ -663,7 +589,7 @@ async fn handle_post_pc_audio_enable(State(ctx): State<AppContext>, req: Request
         .to_string();
 
     ctx.bluetooth.disable().await;
-    start_pc_audio_receiver(mode, ctx.state.clone(), ctx.modules.clone()).await;
+    start_pc_audio_receiver(mode, ctx.state.clone(), ctx.lyrics.clone()).await;
     get_snapshot(&ctx).await
 }
 
@@ -672,72 +598,19 @@ async fn handle_post_pc_audio_disable(State(ctx): State<AppContext>) -> Response
     get_snapshot(&ctx).await
 }
 
-async fn handle_post_modules_toggle(State(ctx): State<AppContext>, req: Request) -> Response {
-    let params = parse_params(req).await;
-    let mod_id = params
-        .get("id")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default();
-    let enable_val = params.get("enabled").and_then(|v| v.as_bool());
-
-    let (ok, target_state) = ctx.modules.toggle_module(mod_id, enable_val).await;
-    let res = serde_json::json!({
-        "status": if ok { "ok" } else { "error" },
-        "id": mod_id,
-        "enabled": target_state
-    });
-    json_response(&res, StatusCode::OK)
-}
-
-async fn handle_post_module_id_toggle(
-    State(ctx): State<AppContext>,
-    AxumPath(id): AxumPath<String>,
-    req: Request,
-) -> Response {
-    let params = parse_params(req).await;
-    let enable_val = params.get("enabled").and_then(|v| v.as_bool());
-
-    let (ok, target_state) = ctx.modules.toggle_module(&id, enable_val).await;
-    let res = serde_json::json!({
-        "status": if ok { "ok" } else { "error" },
-        "id": id,
-        "enabled": target_state
-    });
-    json_response(&res, StatusCode::OK)
-}
-
-async fn handle_post_modules_voip(State(ctx): State<AppContext>, req: Request) -> Response {
-    let params = parse_params(req).await;
-    let enable_val = params.get("enabled").and_then(|v| v.as_bool());
-
-    let (ok, target_state) = ctx.modules.toggle_module("cisco_voip", enable_val).await;
-    let res = serde_json::json!({
-        "status": if ok { "ok" } else { "error" },
-        "voip_enabled": target_state
-    });
-    json_response(&res, StatusCode::OK)
-}
-
 async fn handle_post_bluetooth_mode(State(ctx): State<AppContext>, req: Request) -> Response {
     let params = parse_params(req).await;
-    let mut mode = params
+    let raw_mode = params
         .get("mode")
         .and_then(|v| v.as_str())
-        .unwrap_or("both");
-    if !ctx.modules.has_capability("telephony").await && (mode == "voip" || mode == "both") {
-        mode = "music";
-    }
-    if mode == "music" || mode == "both" {
-        ctx.modules.stop_study_stream(ctx.state.clone()).await;
-    }
+        .unwrap_or("music");
+    let mode = if raw_mode == "off" { "off" } else { "music" };
     ctx.bluetooth.set_mode(mode).await;
     get_snapshot(&ctx).await
 }
 
 async fn handle_post_bluetooth_enable(State(ctx): State<AppContext>) -> Response {
-    ctx.modules.stop_study_stream(ctx.state.clone()).await;
-    let has_voip = ctx.modules.has_capability("telephony").await;
-    ctx.bluetooth.enable(has_voip).await;
+    ctx.bluetooth.enable().await;
     get_snapshot(&ctx).await
 }
 
@@ -747,15 +620,7 @@ async fn handle_post_bluetooth_disable(State(ctx): State<AppContext>) -> Respons
 }
 
 async fn handle_post_bluetooth_toggle(State(ctx): State<AppContext>) -> Response {
-    let is_currently_off = {
-        let s = ctx.state.read().await;
-        s.bt_mode == "off" && !s.bluetooth_active
-    };
-    if is_currently_off {
-        ctx.modules.stop_study_stream(ctx.state.clone()).await;
-    }
-    let has_voip = ctx.modules.has_capability("telephony").await;
-    ctx.bluetooth.toggle(has_voip).await;
+    ctx.bluetooth.toggle().await;
     get_snapshot(&ctx).await
 }
 
@@ -785,7 +650,13 @@ async fn handle_post_bluetooth_prev(State(ctx): State<AppContext>) -> Response {
 }
 
 async fn handle_post_eject(State(ctx): State<AppContext>) -> Response {
+    let was_playing = {
+        let s = ctx.state.read().await;
+        matches!(s.state.as_str(), "playing" | "paused" | "starting")
+    };
+
     stop_playback_unsafe(ctx.state.clone()).await;
+    ctx.lyrics.clear().await;
     {
         let mut s = ctx.state.write().await;
         s.state = "no_disc".to_string();
@@ -793,15 +664,22 @@ async fn handle_post_eject(State(ctx): State<AppContext>) -> Response {
         s.album_title.clear();
         s.album_artist.clear();
         s.cover_url.clear();
+        s.error_message.clear();
         s.last_eject_time = std::time::Instant::now();
     }
 
-    tokio::task::spawn_blocking(|| {
-        let dev = get_cd_device();
-        let _ = Command::new("umount").arg(&dev).output();
-        let _ = Command::new("eject").args(["-i", "0", &dev]).output();
-        let _ = Command::new("eject").arg(&dev).output();
-    });
+    let eject_res = tokio::task::spawn_blocking(move || eject_cd_tray(was_playing))
+        .await
+        .unwrap_or_else(|e| Err(format!("Task join error en eject: {}", e)));
+
+    {
+        let mut s = ctx.state.write().await;
+        s.last_eject_time = std::time::Instant::now();
+        if let Err(ref err) = eject_res {
+            tracing::error!("[Optical] Error al expulsar bandeja: {}", err);
+            s.error_message = err.clone();
+        }
+    }
 
     get_snapshot(&ctx).await
 }
@@ -824,10 +702,9 @@ async fn handle_post_load(State(ctx): State<AppContext>) -> Response {
 async fn handle_post_refresh(State(ctx): State<AppContext>) -> Response {
     let sr1 = ctx.state.clone();
     let sr2 = ctx.state.clone();
+    let ly = ctx.lyrics.clone();
     tokio::spawn(async move {
-        let res = tokio::task::spawn_blocking(move || {
-            get_track_list(Some(sr1))
-        }).await;
+        let res = tokio::task::spawn_blocking(move || get_track_list(Some(sr1), Some(ly))).await;
         if let Ok((t, _, _, _, _)) = res {
             let mut s = sr2.write().await;
             s.tracks = t;
@@ -865,7 +742,7 @@ async fn handle_post_set_buffer(State(ctx): State<AppContext>, req: Request) -> 
         start_playback_unsafe(
             ctx.state.clone(),
             Some(ctx.bluetooth.clone()),
-            Some(ctx.modules.clone()),
+            Some(ctx.lyrics.clone()),
             cur_track,
             curr_pos,
         )
@@ -893,127 +770,70 @@ async fn handle_post_set_release(State(ctx): State<AppContext>, req: Request) ->
         .unwrap_or_default()
         .to_string();
 
-    let mut s = ctx.state.write().await;
-    if !new_title.is_empty() {
-        s.album_title = new_title;
-    }
-    if !new_artist.is_empty() {
-        s.album_artist = new_artist;
-    }
-    if !new_cover.is_empty() {
-        s.cover_url = new_cover;
-    }
-
-    if let Some(serde_json::Value::Array(tracks_arr)) = params.get("tracks") {
-        let mut map: HashMap<i32, (String, String)> = HashMap::new();
-        for tr_val in tracks_arr {
-            if let Some(obj) = tr_val.as_object() {
-                let tn = obj.get("track").and_then(|v| v.as_i64()).map(|v| v as i32);
-                let title = obj
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let artist = obj
-                    .get("artist")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                if let Some(num) = tn {
-                    map.insert(num, (title, artist));
-                }
-            }
+    let meta_opt = {
+        let mut s = ctx.state.write().await;
+        if !new_title.is_empty() {
+            s.album_title = new_title;
+        }
+        if !new_artist.is_empty() {
+            s.album_artist = new_artist;
+        }
+        if !new_cover.is_empty() {
+            s.cover_url = new_cover;
         }
 
-        for tr in &mut s.tracks {
-            if let Some((title, artist)) = map.get(&tr.track) {
-                if !title.is_empty() {
-                    tr.title = title.clone();
-                    if let Ok(c_title) = std::ffi::CString::new(title.clone()) {
-                        unsafe {
-                            crate::cdda_ffi::cdda_set_track_title(tr.track, c_title.as_ptr());
-                        }
+        if let Some(serde_json::Value::Array(tracks_arr)) = params.get("tracks") {
+            let mut map: HashMap<i32, (String, String)> = HashMap::new();
+            for tr_val in tracks_arr {
+                if let Some(obj) = tr_val.as_object() {
+                    let tn = obj.get("track").and_then(|v| v.as_i64()).map(|v| v as i32);
+                    let title = obj
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let artist = obj
+                        .get("artist")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    if let Some(num) = tn {
+                        map.insert(num, (title, artist));
                     }
                 }
-                if !artist.is_empty() {
-                    tr.artist = artist.clone();
+            }
+
+            for tr in &mut s.tracks {
+                if let Some((title, artist)) = map.get(&tr.track) {
+                    if !title.is_empty() {
+                        tr.title = title.clone();
+                        if let Ok(c_title) = std::ffi::CString::new(title.clone()) {
+                            unsafe {
+                                crate::cdda_ffi::cdda_set_track_title(tr.track, c_title.as_ptr());
+                            }
+                        }
+                    }
+                    if !artist.is_empty() {
+                        tr.artist = artist.clone();
+                    }
                 }
             }
         }
+
+        if !s.tracks.is_empty()
+            && matches!(s.state.as_str(), "playing" | "paused" | "starting" | "idle")
+        {
+            Some(s.current_track_lyrics_meta())
+        } else {
+            None
+        }
+    };
+
+    if let Some(meta) = meta_opt {
+        ctx.lyrics
+            .request_for_track(&meta.0, &meta.1, &meta.2, meta.3)
+            .await;
     }
-
-    get_snapshot(&ctx).await
-}
-
-// --- Study Mode Routes ---
-
-async fn handle_study_enable(State(ctx): State<AppContext>) -> Response {
-    let mut s = ctx.state.write().await;
-    s.study_mode_active = true;
-    get_snapshot(&ctx).await
-}
-
-async fn handle_study_disable(State(ctx): State<AppContext>) -> Response {
-    {
-        let mut s = ctx.state.write().await;
-        s.study_mode_active = false;
-    }
-    ctx.modules.stop_study_stream(ctx.state.clone()).await;
-    get_snapshot(&ctx).await
-}
-
-async fn handle_study_lofi_start(State(ctx): State<AppContext>) -> Response {
-    let m = ctx.modules.clone();
-    let s = ctx.state.clone();
-    let bt = ctx.bluetooth.clone();
-    tokio::spawn(async move {
-        m.start_study_stream("lofi", s, bt).await;
-    });
-    get_snapshot(&ctx).await
-}
-
-async fn handle_study_lofi_stop(State(ctx): State<AppContext>) -> Response {
-    ctx.modules.stop_study_stream(ctx.state.clone()).await;
-    get_snapshot(&ctx).await
-}
-
-async fn handle_study_whitenoise_start(State(ctx): State<AppContext>) -> Response {
-    let m = ctx.modules.clone();
-    let s = ctx.state.clone();
-    let bt = ctx.bluetooth.clone();
-    tokio::spawn(async move {
-        m.start_study_stream("whitenoise", s, bt).await;
-    });
-    get_snapshot(&ctx).await
-}
-
-async fn handle_study_whitenoise_stop(State(ctx): State<AppContext>) -> Response {
-    ctx.modules.stop_study_stream(ctx.state.clone()).await;
-    get_snapshot(&ctx).await
-}
-
-async fn handle_study_volume(State(ctx): State<AppContext>, req: Request) -> Response {
-    let params = parse_params(req).await;
-    let vol = params
-        .get("volume")
-        .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-        .unwrap_or(80) as i32;
-
-    let vol = vol.clamp(0, 100);
-    {
-        let mut s = ctx.state.write().await;
-        s.aux_volume = vol;
-    }
-
-    tokio::task::spawn_blocking(move || {
-        let arg = format!("{}%", vol);
-        let _ = Command::new("amixer")
-            .args(["-c", "Headphones", "set", "PCM", &arg])
-            .output();
-        let _ = Command::new("amixer")
-            .args(["-c", "0", "set", "PCM", &arg])
-            .output();
-    });
 
     get_snapshot(&ctx).await
 }

@@ -2,6 +2,7 @@ use crate::hardware::{
     kill_children_blocking, refresh_usb_dac, resolve_alsa_device, spawn_stderr_logger,
     sync_external_volume,
 };
+use crate::lyrics::LyricsManager;
 use crate::playback::stop_playback_unsafe;
 use crate::state::PlayerState;
 use std::collections::HashMap;
@@ -24,6 +25,7 @@ type ManagedObjects = HashMap<
 
 pub struct BluetoothController {
     state_ref: Arc<RwLock<PlayerState>>,
+    lyrics: Arc<LyricsManager>,
     aplay_proc: Arc<StdMutex<Option<Child>>>,
     aplay_dev: Arc<StdMutex<String>>,
     autoplay_running: Arc<AtomicBool>,
@@ -121,6 +123,21 @@ async fn dbus_call<B: serde::Serialize + zbus::zvariant::DynamicType>(
     conn.call_method(Some(b), p, Some(i), m, body).await
 }
 
+fn resolve_bluealsa_aplay() -> (&'static str, &'static str) {
+    const BA5_APLAY: &str = "/opt/bluealsa-5/bin/bluealsa-aplay";
+    const BA5_DAEMON: &str = "/opt/bluealsa-5/bin/bluealsad";
+    const OVERRIDE_PATH: &str = "/etc/systemd/system/bluealsa.service.d/override.conf";
+
+    if Path::new(BA5_APLAY).exists() {
+        if let Ok(content) = std::fs::read_to_string(OVERRIDE_PATH) {
+            if content.contains(BA5_DAEMON) {
+                return (BA5_APLAY, "--profile=A2DP");
+            }
+        }
+    }
+    ("bluealsa-aplay", "--profile-a2dp")
+}
+
 async fn spawn_bluealsa_aplay(
     alsa_dev: &str,
     dac_id: &str,
@@ -134,12 +151,13 @@ async fn spawn_bluealsa_aplay(
         );
     }
 
-    match Command::new("bluealsa-aplay")
+    let (aplay_bin, profile_arg) = resolve_bluealsa_aplay();
+    match Command::new(aplay_bin)
         .args([
             "-D",
             alsa_dev,
             "--volume=none",
-            "--profile-a2dp",
+            profile_arg,
             "--pcm-buffer-time=250000",
             "--pcm-period-time=50000",
         ])
@@ -159,66 +177,74 @@ async fn spawn_bluealsa_aplay(
                 *dev_lock = alsa_dev.to_string();
             }
             tracing::info!(
-                "[Bluetooth] bluealsa-aplay started on {} (PID: {})",
+                "[Bluetooth] {} ({}) started on {} (PID: {})",
+                aplay_bin,
+                profile_arg,
                 alsa_dev,
                 pid
             );
         }
         Err(e) => {
-            tracing::error!("[Bluetooth] Error starting bluealsa-aplay on {}: {}", alsa_dev, e);
+            tracing::error!(
+                "[Bluetooth] Error starting {} ({}) on {}: {}",
+                aplay_bin,
+                profile_arg,
+                alsa_dev,
+                e
+            );
         }
     }
 }
 
 impl BluetoothController {
-    pub fn new(state_ref: Arc<RwLock<PlayerState>>) -> Self {
+    pub fn new(state_ref: Arc<RwLock<PlayerState>>, lyrics: Arc<LyricsManager>) -> Self {
         let aplay_proc = Arc::new(StdMutex::new(None));
         let aplay_dev = Arc::new(StdMutex::new(String::new()));
         let autoplay_running = Arc::new(AtomicBool::new(false));
 
         let ctl = Self {
             state_ref: state_ref.clone(),
+            lyrics: lyrics.clone(),
             aplay_proc: aplay_proc.clone(),
             aplay_dev: aplay_dev.clone(),
             autoplay_running: autoplay_running.clone(),
         };
 
         let sr = state_ref;
+        let ly = lyrics;
         let ap = aplay_proc;
         let ad = aplay_dev;
         let ar = autoplay_running;
         tokio::spawn(async move {
-            monitor_loop(sr, ap, ad, ar).await;
+            monitor_loop(sr, ly, ap, ad, ar).await;
         });
 
         ctl
     }
 
     pub async fn set_mode(&self, mode: &str) {
-        tracing::info!("[Bluetooth] set_mode called with: {}", mode);
-        if mode == "off" {
+        let normalized = if mode == "off" { "off" } else { "music" };
+        tracing::info!(
+            "[Bluetooth] set_mode called with: {} (normalized: {})",
+            mode,
+            normalized
+        );
+        if normalized == "off" {
             self.disable().await;
             return;
         }
 
-        if mode == "music" || mode == "both" {
-            stop_playback_unsafe(self.state_ref.clone()).await;
+        stop_playback_unsafe(self.state_ref.clone()).await;
+        self.lyrics.clear().await;
+        {
             let mut s = self.state_ref.write().await;
             s.pc_audio_active = false;
             s.pc_session_connected = false;
             s.pc_client_label.clear();
             s.bluetooth_active = true;
             s.state = "bluetooth".to_string();
-            s.bt_mode = mode.to_string();
+            s.bt_mode = "music".to_string();
             s.error_message.clear();
-        } else if mode == "voip" {
-            crate::pc_audio::stop_pc_audio_receiver(self.state_ref.clone(), false).await;
-            let mut s = self.state_ref.write().await;
-            s.bt_mode = "voip".to_string();
-            if s.state == "bluetooth" {
-                s.bluetooth_active = false;
-                s.state = "idle".to_string();
-            }
         }
 
         let _ = tokio::process::Command::new("bluetoothctl")
@@ -241,23 +267,17 @@ impl BluetoothController {
             set_adapter_properties(&conn, true, true).await;
         }
 
-        if mode == "music" || mode == "both" {
-            self.start_aplay().await;
-        } else {
-            self.stop_aplay().await;
-        }
+        self.start_aplay().await;
 
-        let mode_str = mode.to_string();
         let sr = self.state_ref.clone();
         let ar = self.autoplay_running.clone();
         tokio::spawn(async move {
-            auto_connect_and_apply(&mode_str, sr, ar).await;
+            auto_connect_and_apply(sr, ar).await;
         });
     }
 
-    pub async fn enable(&self, has_voip_capability: bool) {
-        let mode = if has_voip_capability { "both" } else { "music" };
-        self.set_mode(mode).await;
+    pub async fn enable(&self) {
+        self.set_mode("music").await;
     }
 
     pub async fn disable(&self) {
@@ -288,6 +308,8 @@ impl BluetoothController {
         if !was_active {
             return;
         }
+
+        self.lyrics.clear().await;
 
         if let Ok(conn) = zbus::Connection::system().await {
             set_adapter_properties(&conn, false, false).await;
@@ -361,7 +383,7 @@ impl BluetoothController {
         let _ = std::fs::remove_file("/tmp/current_cover.jpg");
     }
 
-    pub async fn toggle(&self, has_voip_capability: bool) {
+    pub async fn toggle(&self) {
         let (is_active, cur_mode) = {
             let s = self.state_ref.read().await;
             (s.bluetooth_active, s.bt_mode.clone())
@@ -370,8 +392,7 @@ impl BluetoothController {
         if cur_mode != "off" || is_active {
             self.disable().await;
         } else {
-            let mode = if has_voip_capability { "both" } else { "music" };
-            self.set_mode(mode).await;
+            self.set_mode("music").await;
         }
     }
 
@@ -530,7 +551,6 @@ async fn find_player_paths(conn: &zbus::Connection) -> (Option<String>, Option<S
 }
 
 async fn auto_connect_and_apply(
-    mode: &str,
     state_ref: Arc<RwLock<PlayerState>>,
     autoplay_running: Arc<AtomicBool>,
 ) {
@@ -617,19 +637,14 @@ async fn auto_connect_and_apply(
     }
 
     tracing::info!(
-        "[Bluetooth] Connecting {} ({}) for mode '{}'...",
+        "[Bluetooth] Connecting {} ({}) for mode 'music'...",
         candidate_name,
-        path,
-        mode
+        path
     );
 
     let mut initial_connected_uuid: Option<&str> = None;
     if !is_connected {
-        let init_uuid = if mode == "voip" {
-            HFP_AG_UUID
-        } else {
-            AUDIO_SOURCE_UUID
-        };
+        let init_uuid = AUDIO_SOURCE_UUID;
 
         if let Err(e) = dbus_call(
             &conn,
@@ -670,101 +685,42 @@ async fn auto_connect_and_apply(
 
     tokio::time::sleep(Duration::from_millis(300)).await;
 
-    if mode == "voip" {
-        if initial_connected_uuid != Some(HFP_AG_UUID) {
-            if let Err(e) = dbus_call(
-                &conn,
-                "org.bluez",
-                &path,
-                "org.bluez.Device1",
-                "ConnectProfile",
-                &(HFP_AG_UUID,),
-            )
-            .await
-            {
-                tracing::warn!("[Bluetooth] ConnectProfile(HFP) warning: {}", e);
-            }
+    // Avoid duplicate ConnectProfile(A2DP) right after initial connection (prevents br-connection-busy)
+    if initial_connected_uuid != Some(AUDIO_SOURCE_UUID) {
+        if let Err(e) = dbus_call(
+            &conn,
+            "org.bluez",
+            &path,
+            "org.bluez.Device1",
+            "ConnectProfile",
+            &(AUDIO_SOURCE_UUID,),
+        )
+        .await
+        {
+            tracing::warn!("[Bluetooth] ConnectProfile(A2DP) warning: {}", e);
         }
+    }
+    // Let A2DP codec negotiation settle before disconnecting HFP
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let still_music = {
+        let s = state_ref.read().await;
+        s.bt_mode == "music"
+    };
+    if still_music {
         if let Err(e) = dbus_call(
             &conn,
             "org.bluez",
             &path,
             "org.bluez.Device1",
             "DisconnectProfile",
-            &(AUDIO_SOURCE_UUID,),
+            &(HFP_AG_UUID,),
         )
         .await
         {
-            tracing::debug!("[Bluetooth] DisconnectProfile(A2DP) warning: {}", e);
+            tracing::debug!("[Bluetooth] DisconnectProfile(HFP) warning: {}", e);
         }
-    } else if mode == "music" {
-        // Avoid duplicate ConnectProfile(A2DP) right after initial connection (prevents br-connection-busy)
-        if initial_connected_uuid != Some(AUDIO_SOURCE_UUID) {
-            if let Err(e) = dbus_call(
-                &conn,
-                "org.bluez",
-                &path,
-                "org.bluez.Device1",
-                "ConnectProfile",
-                &(AUDIO_SOURCE_UUID,),
-            )
-            .await
-            {
-                tracing::warn!("[Bluetooth] ConnectProfile(A2DP) warning: {}", e);
-            }
-        }
-        // Let A2DP codec negotiation settle before disconnecting HFP
-        tokio::time::sleep(Duration::from_millis(1200)).await;
-        let still_music = {
-            let s = state_ref.read().await;
-            s.bt_mode == "music"
-        };
-        if still_music {
-            if let Err(e) = dbus_call(
-                &conn,
-                "org.bluez",
-                &path,
-                "org.bluez.Device1",
-                "DisconnectProfile",
-                &(HFP_AG_UUID,),
-            )
-            .await
-            {
-                tracing::debug!("[Bluetooth] DisconnectProfile(HFP) warning: {}", e);
-            }
-        }
-        trigger_autoplay(state_ref, autoplay_running);
-    } else if mode == "both" {
-        if initial_connected_uuid != Some(HFP_AG_UUID) {
-            if let Err(e) = dbus_call(
-                &conn,
-                "org.bluez",
-                &path,
-                "org.bluez.Device1",
-                "ConnectProfile",
-                &(HFP_AG_UUID,),
-            )
-            .await
-            {
-                tracing::warn!("[Bluetooth] ConnectProfile(HFP) warning: {}", e);
-            }
-        }
-        if initial_connected_uuid != Some(AUDIO_SOURCE_UUID) {
-            if let Err(e) = dbus_call(
-                &conn,
-                "org.bluez",
-                &path,
-                "org.bluez.Device1",
-                "ConnectProfile",
-                &(AUDIO_SOURCE_UUID,),
-            )
-            .await
-            {
-                tracing::warn!("[Bluetooth] ConnectProfile(A2DP) warning: {}", e);
-            }
-        }
-        trigger_autoplay(state_ref, autoplay_running);
     }
+    trigger_autoplay(state_ref, autoplay_running);
 }
 
 fn trigger_autoplay(state_ref: Arc<RwLock<PlayerState>>, autoplay_running: Arc<AtomicBool>) {
@@ -799,14 +755,17 @@ fn trigger_autoplay(state_ref: Arc<RwLock<PlayerState>>, autoplay_running: Arc<A
 
 async fn monitor_loop(
     state_ref: Arc<RwLock<PlayerState>>,
+    lyrics: Arc<LyricsManager>,
     aplay_proc: Arc<StdMutex<Option<Child>>>,
     aplay_dev: Arc<StdMutex<String>>,
     autoplay_running: Arc<AtomicBool>,
 ) {
     let mut was_connected = false;
     let mut last_art_url = String::new();
+    let mut last_lyrics_track = (String::new(), String::new());
     let mut dbus_conn: Option<zbus::Connection> = None;
     let mut last_respawn_time: Option<Instant> = None;
+    let mut last_bluealsa_owner: Option<String> = None;
 
     loop {
         tokio::time::sleep(Duration::from_millis(1000)).await;
@@ -891,23 +850,6 @@ async fn monitor_loop(
                 }
             }
 
-            // If in VoIP-only mode and an A2DP MediaPlayer appears, disconnect A2DP cleanly
-            if found_connected_dev && cur_mode == "voip" {
-                if let Some(ref p_str) = player_path {
-                    if let Some((dev_path, _)) = p_str.rsplit_once('/') {
-                        let _ = dbus_call(
-                            conn,
-                            "org.bluez",
-                            dev_path,
-                            "org.bluez.Device1",
-                            "DisconnectProfile",
-                            &(AUDIO_SOURCE_UUID,),
-                        )
-                        .await;
-                    }
-                }
-            }
-
             let adapter_discoverable = objects
                 .iter()
                 .find(|(p, _)| p.as_str() == "/org/bluez/hci0")
@@ -916,12 +858,12 @@ async fn monitor_loop(
                 .map(val_to_bool)
                 .unwrap_or(false);
 
-            if found_connected_dev && (cur_mode == "music" || cur_mode == "both") && adapter_discoverable {
+            if found_connected_dev && cur_mode == "music" && adapter_discoverable {
                 // Always keep ISCAN off while connected (even if set_mode was called while already connected)
                 set_adapter_properties(conn, false, false).await;
             }
 
-            if just_connected && (cur_mode == "music" || cur_mode == "both") {
+            if just_connected && cur_mode == "music" {
                 tracing::info!(
                     "[Bluetooth] Device connected: {}. Disabling ISCAN/SNIFF and triggering auto-play...",
                     dev_name
@@ -974,10 +916,7 @@ async fn monitor_loop(
                 set_adapter_properties(conn, true, true).await;
             }
 
-            if found_connected_dev
-                && player_path.is_some()
-                && (cur_mode == "music" || cur_mode == "both")
-            {
+            if found_connected_dev && player_path.is_some() && cur_mode == "music" {
                 let p_str = player_path.unwrap();
                 let props_reply = dbus_call(
                     conn,
@@ -1048,11 +987,18 @@ async fn monitor_loop(
                         {
                             let mut s = state_ref.write().await;
                             s.bt_status = status;
-                            s.bt_title = title;
-                            s.bt_artist = artist;
-                            s.bt_album = album;
+                            s.bt_title = title.clone();
+                            s.bt_artist = artist.clone();
+                            s.bt_album = album.clone();
                             s.bt_duration = (dur_ms as f64) / 1000.0;
                             s.bt_elapsed = (pos_ms as f64) / 1000.0;
+                        }
+
+                        if !title.is_empty() && (artist != last_lyrics_track.0 || title != last_lyrics_track.1) {
+                            last_lyrics_track = (artist.clone(), title.clone());
+                            lyrics
+                                .request_for_track(&artist, &title, &album, (dur_ms as f64) / 1000.0)
+                                .await;
                         }
 
                         if !art_url.is_empty() && art_url != last_art_url {
@@ -1063,10 +1009,12 @@ async fn monitor_loop(
                 }
             } else if !found_connected_dev {
                 last_art_url.clear();
+                last_lyrics_track = (String::new(), String::new());
                 let clear_cover = cur_mode != "off" || was_connected;
                 if clear_cover {
                     let _ = std::fs::remove_file("/tmp/current_cover.bmp");
                     let _ = std::fs::remove_file("/tmp/current_cover.jpg");
+                    lyrics.clear().await;
                 }
                 let mut s = state_ref.write().await;
                 s.bt_status = "stopped".to_string();
@@ -1079,6 +1027,7 @@ async fn monitor_loop(
                     s.cover_url.clear();
                 }
             } else {
+                last_lyrics_track = (String::new(), String::new());
                 let mut s = state_ref.write().await;
                 s.bt_status = "stopped".to_string();
             }
@@ -1090,7 +1039,7 @@ async fn monitor_loop(
                 let s = state_ref.read().await;
                 s.bt_mode.clone()
             };
-            if cur_mode_now == "music" || cur_mode_now == "both" {
+            if cur_mode_now == "music" {
                 let (dac_id, vl, vr, ml, mr) = {
                     let mut s = state_ref.write().await;
                     let d = refresh_usb_dac(&mut s);
@@ -1120,11 +1069,37 @@ async fn monitor_loop(
                     }
                 };
 
+                let cur_bluealsa_owner: Option<String> = dbus_call(
+                    conn,
+                    "org.freedesktop.DBus",
+                    "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus",
+                    "GetNameOwner",
+                    &("org.bluealsa",),
+                )
+                .await
+                .ok()
+                .and_then(|reply| reply.body().deserialize::<String>().ok());
+                let bluealsa_restarted = match (&last_bluealsa_owner, &cur_bluealsa_owner) {
+                    (Some(prev), Some(curr)) if prev != curr => {
+                        tracing::warn!(
+                            "[Bluetooth] org.bluealsa D-Bus owner changed ({} -> {}), restarting bluealsa-aplay",
+                            prev,
+                            curr
+                        );
+                        true
+                    }
+                    _ => false,
+                };
+                if let Some(curr) = cur_bluealsa_owner {
+                    last_bluealsa_owner = Some(curr);
+                }
+
                 let cooldown_ok = last_respawn_time
                     .map(|t| t.elapsed() >= Duration::from_secs(2))
                     .unwrap_or(true);
 
-                if dev_changed || (is_dead && cooldown_ok) {
+                if dev_changed || bluealsa_restarted || (is_dead && cooldown_ok) {
                     if dev_changed {
                         tracing::info!(
                             "[Bluetooth] Audio device changed ({} -> {}), restarting bluealsa-aplay",
@@ -1158,8 +1133,18 @@ async fn process_cover_art(art_url: &str, state_ref: Arc<RwLock<PlayerState>>) {
     if Path::new(&local_path).exists() {
         let lp = local_path.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            let _ = Command::new("ffmpeg")
-                .args(["-y", "-i", &lp, "-vf", "scale=240:240", "/tmp/current_cover.bmp"])
+            let _ = Command::new("nice")
+                .args([
+                    "-n",
+                    "19",
+                    "ffmpeg",
+                    "-y",
+                    "-i",
+                    &lp,
+                    "-vf",
+                    "scale=240:240",
+                    "/tmp/current_cover.bmp",
+                ])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();

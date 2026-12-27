@@ -1,7 +1,6 @@
-use crate::bluetooth::BluetoothController;
 use crate::cdda_ffi;
 use crate::hardware::{refresh_usb_dac, sync_external_volume};
-use crate::modules::ModuleManager;
+use crate::lyrics::LyricsManager;
 use crate::pc_audio_ffi;
 use crate::playback::stop_playback_unsafe;
 use crate::state::PlayerState;
@@ -18,25 +17,22 @@ const PC_DISCOVER_REQ: &[u8] = b"PC_AUDIO_DISCOVER_V1";
 const PC_DISCOVER_REPLY: &[u8] = b"PC_AUDIO_HERE_V1 4010";
 const MANUAL_BLOCK_COOLDOWN: Duration = Duration::from_secs(30);
 
-fn is_busy_locked(s: &PlayerState) -> bool {
+fn busy_reason_locked(s: &PlayerState) -> Option<&'static str> {
     if s.pc_session_connected {
-        return true;
+        return Some("No disponible: PC Audio ocupado");
     }
     if let Some(until) = s.pc_manual_block_until {
         if Instant::now() < until {
-            return true;
+            return Some("No disponible: pausa manual activa");
         }
     }
+    if s.bluetooth_active {
+        return Some("No disponible: Bluetooth activo");
+    }
     if s.state == "playing" || s.state == "starting" {
-        return true;
+        return Some("No disponible: CD reproduciendo");
     }
-    if s.bluetooth_active && s.bt_connected {
-        return true;
-    }
-    if s.study_lofi_active || s.study_whitenoise_active {
-        return true;
-    }
-    false
+    None
 }
 
 fn restore_after_pc_locked(s: &mut PlayerState) {
@@ -58,10 +54,10 @@ fn restore_after_pc_locked(s: &mut PlayerState) {
 pub async fn start_pc_audio_receiver(
     mode: String,
     state_ref: Arc<RwLock<PlayerState>>,
-    modules: Arc<ModuleManager>,
+    lyrics: Arc<LyricsManager>,
 ) {
-    modules.stop_study_stream(state_ref.clone()).await;
     stop_playback_unsafe(state_ref.clone()).await;
+    lyrics.clear().await;
 
     let (session_id, dac_id, vol_l, vol_r, mute_l, mute_r) = {
         let mut s = state_ref.write().await;
@@ -164,8 +160,7 @@ pub async fn stop_pc_audio_receiver(
 
 pub fn spawn_pc_control_server(
     state_ref: Arc<RwLock<PlayerState>>,
-    modules: Arc<ModuleManager>,
-    bluetooth: Arc<BluetoothController>,
+    lyrics: Arc<LyricsManager>,
 ) {
     // 1. UDP Discovery Responder on port 4010
     tokio::spawn(async move {
@@ -210,10 +205,9 @@ pub fn spawn_pc_control_server(
                 Ok((stream, addr)) => {
                     let _ = stream.set_nodelay(true);
                     let sr = state_ref.clone();
-                    let mods = modules.clone();
-                    let bt = bluetooth.clone();
+                    let ly = lyrics.clone();
                     tokio::spawn(async move {
-                        handle_control_client(stream, addr, sr, mods, bt).await;
+                        handle_control_client(stream, addr, sr, ly).await;
                     });
                 }
                 Err(e) => {
@@ -229,8 +223,7 @@ async fn handle_control_client(
     stream: TcpStream,
     peer: std::net::SocketAddr,
     state_ref: Arc<RwLock<PlayerState>>,
-    modules: Arc<ModuleManager>,
-    bluetooth: Arc<BluetoothController>,
+    lyrics: Arc<LyricsManager>,
 ) {
     let (rd, mut wr) = stream.into_split();
     let mut reader = BufReader::new(rd);
@@ -253,12 +246,15 @@ async fn handle_control_client(
                 }
 
                 if cmd == "CHECK_BUSY" {
-                    let busy = {
+                    let reason = {
                         let s = state_ref.read().await;
-                        is_busy_locked(&s)
+                        busy_reason_locked(&s)
                     };
-                    let reply = if busy { b"1\n" } else { b"0\n" };
-                    if wr.write_all(reply).await.is_err() {
+                    let reply = match reason {
+                        Some(msg) => format!("1 {}\n", msg),
+                        None => "0\n".to_string(),
+                    };
+                    if wr.write_all(reply.as_bytes()).await.is_err() {
                         break;
                     }
                     continue;
@@ -266,7 +262,7 @@ async fn handle_control_client(
 
                 if let Some(rest) = cmd.strip_prefix("REQ_PORT") {
                     if owned_session.is_some() {
-                        let _ = wr.write_all(b"BUSY\n").await;
+                        let _ = wr.write_all(b"BUSY No disponible: PC Audio ocupado\n").await;
                         continue;
                     }
                     let mut parts = rest.split_whitespace();
@@ -278,11 +274,9 @@ async fn handle_control_client(
                     // Atomically check availability and reserve PC session
                     let reserved = {
                         let mut s = state_ref.write().await;
-                        if is_busy_locked(&s) {
-                            None
+                        if let Some(reason) = busy_reason_locked(&s) {
+                            Err(reason)
                         } else {
-                            let bt_was_active = s.bluetooth_active;
-                            let study_was_active = s.study_lofi_active || s.study_whitenoise_active;
                             s.session_id += 1;
                             let sid = s.session_id;
                             s.pc_session_connected = true;
@@ -295,21 +289,26 @@ async fn handle_control_client(
                             s.state = "pc_audio".to_string();
                             s.error_message.clear();
                             let dac_id = refresh_usb_dac(&mut s);
-                            Some((sid, dac_id, bt_was_active, study_was_active, s.vol_l, s.vol_r, s.mute_l, s.mute_r))
+                            Ok((sid, dac_id, s.vol_l, s.vol_r, s.mute_l, s.mute_r))
                         }
                     };
 
-                    let Some((sid, dac_id, bt_was_active, study_was_active, vl, vr, ml, mr)) = reserved else {
-                        let _ = wr.write_all(b"BUSY\n").await;
-                        continue;
+                    let (sid, dac_id, vl, vr, ml, mr) = match reserved {
+                        Ok(tuple) => tuple,
+                        Err(reason) => {
+                            let reply = format!("BUSY {}\n", reason);
+                            let _ = wr.write_all(reply.as_bytes()).await;
+                            tracing::info!(
+                                "PC Audio REQ_PORT rechazado para {} ({}): {}",
+                                client_name,
+                                peer,
+                                reason
+                            );
+                            continue;
+                        }
                     };
 
-                    if bt_was_active {
-                        bluetooth.disable().await;
-                    }
-                    if study_was_active {
-                        modules.stop_study_stream(state_ref.clone()).await;
-                    }
+                    lyrics.clear().await;
                     sync_external_volume(vl, vr, ml, mr, &dac_id);
 
                     let dac_clone = dac_id.clone();
@@ -385,12 +384,26 @@ async fn handle_control_client(
             Err(_) => {
                 // Periodic check for preemption or UDP BYE when owning an active session
                 if let Some(sid) = owned_session {
-                    let still_ours = {
+                    let (still_ours, preempt_reason) = {
                         let s = state_ref.read().await;
-                        s.session_id == sid && s.pc_session_connected && s.pc_audio_active
+                        let ours = s.session_id == sid && s.pc_session_connected && s.pc_audio_active;
+                        let reason = if ours {
+                            None
+                        } else if s.bluetooth_active {
+                            Some("No disponible: Bluetooth activo")
+                        } else if s.state == "playing" || s.state == "starting" {
+                            Some("No disponible: CD reproduciendo")
+                        } else {
+                            Some("No disponible: sesion cerrada en la Pi")
+                        };
+                        (ours, reason)
                     };
                     let engine_alive = unsafe { pc_audio_ffi::pc_audio_is_running() != 0 };
                     if !still_ours || !engine_alive || last_tcp_rx.elapsed() > Duration::from_secs(8) {
+                        if let Some(reason) = preempt_reason {
+                            let msg = format!("UNAVAILABLE {}\n", reason);
+                            let _ = wr.write_all(msg.as_bytes()).await;
+                        }
                         tracing::info!(
                             "PC Audio sesión terminada para {} (ours={}, engine={}, tcp_idle={}s)",
                             client_name,
@@ -425,5 +438,23 @@ async fn handle_control_client(
             .await;
             tracing::info!("PC Audio liberado (disponible de nuevo) tras sesión de {}", client_name);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn busy_reason_blocks_pc_audio_when_bluetooth_active_even_disconnected() {
+        let mut s = PlayerState::new();
+        assert_eq!(busy_reason_locked(&s), None);
+
+        s.bluetooth_active = true;
+        s.bt_connected = false;
+        assert_eq!(busy_reason_locked(&s), Some("No disponible: Bluetooth activo"));
+
+        s.bt_connected = true;
+        assert_eq!(busy_reason_locked(&s), Some("No disponible: Bluetooth activo"));
     }
 }

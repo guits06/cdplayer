@@ -1,0 +1,74 @@
+--- a/src/a2dp-opus.c
++++ b/src/a2dp-opus.c
+@@ -135,8 +135,8 @@
+ 	const unsigned int channels = t_pcm->channels;
+ 	const unsigned int rate = t_pcm->rate;
+ 	const unsigned int opus_frame_dms = a2dp_opus_get_frame_dms(configuration);
+-	const size_t opus_frame_pcm_samples = opus_frame_dms * rate / 10000;
+-	const size_t opus_frame_pcm_frames = opus_frame_pcm_samples / channels;
++	const size_t opus_frame_pcm_frames = opus_frame_dms * rate / 10000;
++	const size_t opus_frame_pcm_samples = opus_frame_pcm_frames * channels;
+ 
+ 	int err;
+ 	if ((opus = opus_encoder_create(rate, channels, OPUS_APPLICATION_AUDIO, &err)) == NULL ||
+@@ -281,7 +281,10 @@
+ 	const unsigned int channels = t_pcm->channels;
+ 	const unsigned int rate = t_pcm->rate;
+ 	const unsigned int opus_frame_dms = a2dp_opus_get_frame_dms(configuration);
+-	const size_t opus_frame_pcm_samples = opus_frame_dms * rate / 10000;
++	const size_t opus_frame_pcm_frames = opus_frame_dms * rate / 10000;
++	/* Allocate for RFC 6716 max Opus frame (120 ms @ 48 kHz = 5760 frames/ch) */
++	const size_t opus_pcm_max_frames = opus_frame_pcm_frames > 5760 ? opus_frame_pcm_frames : 5760;
++	const size_t opus_pcm_max_samples = opus_pcm_max_frames * channels;
+ 
+ 	int err;
+ 	if ((opus = opus_decoder_create(rate, channels, &err)) == NULL ||
+@@ -295,7 +298,7 @@
+ 	pthread_cleanup_push(PTHREAD_CLEANUP(ffb_free), &bt);
+ 	pthread_cleanup_push(PTHREAD_CLEANUP(ffb_free), &pcm);
+ 
+-	if (ffb_init_int16_t(&pcm, opus_frame_pcm_samples) == -1 ||
++	if (ffb_init_int16_t(&pcm, opus_pcm_max_samples) == -1 ||
+ 			ffb_init_uint8_t(&bt, t->mtu_read) == -1) {
+ 		error("Couldn't create data buffers: %s", strerror(errno));
+ 		goto fail_ffb;
+@@ -338,12 +341,36 @@
+ 		}
+ 
+ 		const uint8_t *rtp_payload = (uint8_t *)(rtp_media_header + 1);
++		if ((size_t)(rtp_payload - (uint8_t *)bt.data) >= (size_t)len)
++			continue;
+ 		size_t rtp_payload_len = len - (rtp_payload - (uint8_t *)bt.data);
+ 
++		if (missing_rtp_frames > 0) {
++			int plc_count = missing_rtp_frames > 5 ? 5 : missing_rtp_frames;
++			for (int i = 0; i < plc_count; i++) {
++				int plc_len = opus_decode(opus, NULL, 0, pcm.data, opus_frame_pcm_frames, 0);
++				if (plc_len > 0) {
++					const size_t plc_samples = (size_t)plc_len * channels;
++					io_pcm_scale(t_pcm, pcm.data, plc_samples);
++					if (io_pcm_write(t_pcm, pcm.data, plc_samples) == -1)
++						error("PCM write error: %s", strerror(errno));
++					rtp_state_update(&rtp, plc_len);
++				}
++			}
++		}
++
+ 		if ((len = opus_decode(opus, rtp_payload, rtp_payload_len,
+-						pcm.data, ffb_blen_in(&pcm), 0)) < 0) {
+-			error("Opus decoding error: %s", opus_strerror(len));
+-			break;
++						pcm.data, ffb_len_in(&pcm) / channels, 0)) < 0) {
++			warn("Opus decoding error: %s (concealing frame)", opus_strerror(len));
++			int plc_len = opus_decode(opus, NULL, 0, pcm.data, opus_frame_pcm_frames, 0);
++			if (plc_len > 0) {
++				const size_t plc_samples = (size_t)plc_len * channels;
++				io_pcm_scale(t_pcm, pcm.data, plc_samples);
++				if (io_pcm_write(t_pcm, pcm.data, plc_samples) == -1)
++					error("PCM write error: %s", strerror(errno));
++				rtp_state_update(&rtp, plc_len);
++			}
++			continue;
+ 		}
+ 
+ 		const size_t samples = len * channels;

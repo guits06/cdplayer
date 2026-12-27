@@ -16,6 +16,9 @@ release-assets/
 
 # Rust build artifacts
 target/
+touch-panel/cdpanel
+touch-panel/cdpanel.arm64
+rpi-sysroot/
 
 # Python cache y logs
 __pycache__/

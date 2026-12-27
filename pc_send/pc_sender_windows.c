@@ -985,7 +985,18 @@ int main(int argc, char* argv[]) {
                 }
 
                 char line[256];
-                if (!tcp_send_all(tcp_sock, "CHECK_BUSY\n", 11) || !tcp_recv_line(tcp_sock, line, sizeof(line), 800) || line[0] != '0') {
+                if (!tcp_send_all(tcp_sock, "CHECK_BUSY\n", 11) || !tcp_recv_line(tcp_sock, line, sizeof(line), 800)) {
+                    closesocket(tcp_sock);
+                    tcp_sock = INVALID_SOCKET;
+                    retry_deadline_us = now_us() + (uint64_t)g_cfg.retry_interval_sec * 1000000ULL;
+                    st = ST_RETRY_WAIT;
+                    continue;
+                }
+                if (line[0] != '0') {
+                    if (!g_cfg.daemon_mode) {
+                        printf("[win-sender] Raspberry Pi no disponible (%s). Reintentando en %ds.\n", line, g_cfg.retry_interval_sec);
+                        fflush(stdout);
+                    }
                     closesocket(tcp_sock);
                     tcp_sock = INVALID_SOCKET;
                     retry_deadline_us = now_us() + (uint64_t)g_cfg.retry_interval_sec * 1000000ULL;
@@ -997,8 +1008,18 @@ int main(int argc, char* argv[]) {
                 snprintf(req, sizeof(req), "REQ_PORT %s %u\n", g_hostname, target_rate);
                 unsigned int udp_port = 0;
                 if (!tcp_send_all(tcp_sock, req, strlen(req)) ||
-                    !tcp_recv_line(tcp_sock, line, sizeof(line), 1500) ||
-                    sscanf(line, "PORT %u", &udp_port) != 1 || udp_port == 0 || udp_port > 65535) {
+                    !tcp_recv_line(tcp_sock, line, sizeof(line), 1500)) {
+                    closesocket(tcp_sock);
+                    tcp_sock = INVALID_SOCKET;
+                    retry_deadline_us = now_us() + (uint64_t)g_cfg.retry_interval_sec * 1000000ULL;
+                    st = ST_RETRY_WAIT;
+                    continue;
+                }
+                if (sscanf(line, "PORT %u", &udp_port) != 1 || udp_port == 0 || udp_port > 65535) {
+                    if (!g_cfg.daemon_mode) {
+                        printf("[win-sender] Raspberry Pi no disponible / REQ_PORT rechazado (%s). Reintentando en %ds.\n", line, g_cfg.retry_interval_sec);
+                        fflush(stdout);
+                    }
                     closesocket(tcp_sock);
                     tcp_sock = INVALID_SOCKET;
                     retry_deadline_us = now_us() + (uint64_t)g_cfg.retry_interval_sec * 1000000ULL;
@@ -1100,8 +1121,32 @@ int main(int argc, char* argv[]) {
                 FD_SET(tcp_sock, &tr);
                 struct timeval tv0 = { 0, 0 };
                 if (select(0, &tr, NULL, NULL, &tv0) > 0) {
-                    char drain[128];
-                    int rn = recv(tcp_sock, drain, sizeof(drain), 0);
+                    char drain[256];
+                    int rn = recv(tcp_sock, drain, (int)(sizeof(drain) - 1U), 0);
+                    if (rn > 0) {
+                        drain[rn] = '\0';
+                        const char* msg = strstr(drain, "UNAVAILABLE");
+                        if (msg != NULL) {
+                            char clean[192];
+                            size_t ci = 0;
+                            while (msg[ci] != '\0' && msg[ci] != '\n' && msg[ci] != '\r' && ci + 1U < sizeof(clean)) {
+                                clean[ci] = msg[ci];
+                                ci++;
+                            }
+                            clean[ci] = '\0';
+                            if (!g_cfg.daemon_mode) {
+                                printf("[win-sender] Raspberry Pi no disponible (%s). Desconectando...\n", clean);
+                                fflush(stdout);
+                            }
+                            closesocket(udp_sock);
+                            closesocket(tcp_sock);
+                            udp_sock = tcp_sock = INVALID_SOCKET;
+                            preroll_w = preroll_count = 0;
+                            retry_deadline_us = now_us() + (uint64_t)g_cfg.retry_interval_sec * 1000000ULL;
+                            st = (now_us() - last_audio_us < 1500000ULL) ? ST_RETRY_WAIT : ST_IDLE;
+                            continue;
+                        }
+                    }
                     if (rn <= 0) {
                         closesocket(udp_sock);
                         closesocket(tcp_sock);

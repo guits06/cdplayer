@@ -5,7 +5,7 @@ use crate::hardware::{
     get_cd_device, kill_children_blocking, refresh_usb_dac, resolve_alsa_device, set_drive_speed,
     spawn_stderr_logger,
 };
-use crate::modules::ModuleManager;
+use crate::lyrics::LyricsManager;
 use crate::pc_audio_ffi;
 use crate::state::PlayerState;
 use std::ffi::CString;
@@ -59,17 +59,12 @@ pub async fn stop_playback_unsafe(state_ref: Arc<RwLock<PlayerState>>) {
 pub async fn start_playback_unsafe(
     state_ref: Arc<RwLock<PlayerState>>,
     bluetooth: Option<Arc<BluetoothController>>,
-    modules: Option<Arc<ModuleManager>>,
+    lyrics: Option<Arc<LyricsManager>>,
     track: i32,
     seek_time: f64,
 ) {
-    // Ensure mutually exclusive audio modes (Study Mode, Bluetooth, PC Audio) are cleanly stopped
+    // Ensure mutually exclusive audio modes (Bluetooth, PC Audio) are cleanly stopped
     let mut stopped_external = false;
-    if let Some(ref mgr) = modules {
-        if mgr.stop_study_stream(state_ref.clone()).await {
-            stopped_external = true;
-        }
-    }
 
     let (bt_active, pc_active) = {
         let s = state_ref.read().await;
@@ -110,7 +105,7 @@ pub async fn start_playback_unsafe(
 
     if need_tracks {
         if let Ok((loaded_tracks, title, artist, leadout, raw_offsets)) =
-            tokio::task::spawn_blocking(|| get_track_list(None)).await
+            tokio::task::spawn_blocking(|| get_track_list(None, None)).await
         {
             if !loaded_tracks.is_empty() {
                 let no_title = title.is_empty();
@@ -133,8 +128,9 @@ pub async fn start_playback_unsafe(
                 }
                 if no_title && leadout > 0 {
                     let sr = state_ref.clone();
+                    let ly = lyrics.clone();
                     tokio::spawn(async move {
-                        auto_enrich_musicbrainz(leadout, sr).await;
+                        auto_enrich_musicbrainz(leadout, sr, ly).await;
                     });
                 }
             }
@@ -200,25 +196,35 @@ pub async fn start_playback_unsafe(
     }
 
     if ret == 0 {
-        {
+        let meta = {
             let mut s = state_ref.write().await;
             s.state = "playing".to_string();
             s.current_track = track;
             s.error_message.clear();
+            s.current_track_lyrics_meta()
+        };
+        if let Some(ref ly) = lyrics {
+            ly.request_for_track(&meta.0, &meta.1, &meta.2, meta.3).await;
         }
         let sr = state_ref.clone();
+        let ly = lyrics.clone();
         tokio::spawn(async move {
-            monitor_playback_native(sr, track, session).await;
+            monitor_playback_native(sr, ly, track, session).await;
         });
         return;
     } else if ret == -2 {
-        let mut s = state_ref.write().await;
-        s.tracks.clear();
-        s.album_title.clear();
-        s.album_artist.clear();
-        s.cover_url.clear();
-        s.state = "no_disc".to_string();
-        s.error_message.clear();
+        {
+            let mut s = state_ref.write().await;
+            s.tracks.clear();
+            s.album_title.clear();
+            s.album_artist.clear();
+            s.cover_url.clear();
+            s.state = "no_disc".to_string();
+            s.error_message.clear();
+        }
+        if let Some(ref ly) = lyrics {
+            ly.clear().await;
+        }
         tracing::info!("No hay disco insertado en el lector (cdda_play=-2).");
         return;
     } else if ret == -3 {
@@ -291,7 +297,7 @@ pub async fn start_playback_unsafe(
                         let err_play = spawn_stderr_logger("aplay", child_play.stderr.take());
                         let err_read = spawn_stderr_logger("cd-read", child_read.stderr.take());
 
-                        {
+                        let meta = {
                             let mut s = state_ref.write().await;
                             if s.session_id != session {
                                 drop(s);
@@ -304,6 +310,10 @@ pub async fn start_playback_unsafe(
                             s.current_track = track;
                             s.play_start_time = Some(Instant::now());
                             s.error_message.clear();
+                            s.current_track_lyrics_meta()
+                        };
+                        if let Some(ref ly) = lyrics {
+                            ly.request_for_track(&meta.0, &meta.1, &meta.2, meta.3).await;
                         }
 
                         let sr = state_ref.clone();
@@ -311,7 +321,7 @@ pub async fn start_playback_unsafe(
                             monitor_playback_fallback(
                                 sr,
                                 bluetooth,
-                                modules,
+                                lyrics,
                                 track,
                                 session,
                                 err_play,
@@ -344,7 +354,7 @@ pub async fn start_playback_unsafe(
 fn monitor_playback_fallback(
     state_ref: Arc<RwLock<PlayerState>>,
     bluetooth: Option<Arc<BluetoothController>>,
-    modules: Option<Arc<ModuleManager>>,
+    lyrics: Option<Arc<LyricsManager>>,
     track: i32,
     session_id: u64,
     err_play: Arc<StdMutex<String>>,
@@ -437,6 +447,9 @@ fn monitor_playback_fallback(
         match action {
             Some("error") => {
                 stop_playback_unsafe(state_ref.clone()).await;
+                if let Some(ref ly) = lyrics {
+                    ly.clear().await;
+                }
                 let mut s = state_ref.write().await;
                 s.state = "error".to_string();
                 s.error_message = err_detail.clone();
@@ -451,14 +464,17 @@ fn monitor_playback_fallback(
                 );
                 let sr = state_ref.clone();
                 let bt = bluetooth.clone();
-                let mods = modules.clone();
+                let ly = lyrics.clone();
                 tokio::spawn(async move {
-                    start_playback_unsafe(sr, bt, mods, next_track_num, 0.0).await;
+                    start_playback_unsafe(sr, bt, ly, next_track_num, 0.0).await;
                 });
                 break;
             }
             Some("finished") => {
                 stop_playback_unsafe(state_ref.clone()).await;
+                if let Some(ref ly) = lyrics {
+                    ly.clear().await;
+                }
                 let mut s = state_ref.write().await;
                 s.current_track = 1;
                 s.state = "idle".to_string();
@@ -474,14 +490,17 @@ fn monitor_playback_fallback(
 
 pub async fn monitor_playback_native(
     state_ref: Arc<RwLock<PlayerState>>,
-    _track: i32,
+    lyrics: Option<Arc<LyricsManager>>,
+    track: i32,
     session_id: u64,
 ) {
     let mut st = CDStatusC::default();
+    let mut last_track = track;
     loop {
         tokio::time::sleep(Duration::from_millis(250)).await;
 
         let engine_state;
+        let track_changed_meta;
         {
             let mut s = state_ref.write().await;
             if s.session_id != session_id
@@ -497,11 +516,26 @@ pub async fn monitor_playback_native(
             s.bytes_played = (st.elapsed_time * 176400.0) as u64;
             s.buffer_fill_pct = st.buffer_fill_pct;
             engine_state = st.state;
+            if engine_state == 1 && st.current_track != last_track {
+                last_track = st.current_track;
+                track_changed_meta = Some(s.current_track_lyrics_meta());
+            } else {
+                track_changed_meta = None;
+            }
+        }
+
+        if let Some(meta) = track_changed_meta {
+            if let Some(ref ly) = lyrics {
+                ly.request_for_track(&meta.0, &meta.1, &meta.2, meta.3).await;
+            }
         }
 
         // Disc finished naturally
         if engine_state == 0 {
             stop_playback_unsafe(state_ref.clone()).await;
+            if let Some(ref ly) = lyrics {
+                ly.clear().await;
+            }
             let mut s = state_ref.write().await;
             s.current_track = 1;
             s.state = "idle".to_string();
@@ -513,6 +547,9 @@ pub async fn monitor_playback_native(
         // Disc physically ejected during playback
         if engine_state == -2 {
             stop_playback_unsafe(state_ref.clone()).await;
+            if let Some(ref ly) = lyrics {
+                ly.clear().await;
+            }
             let mut s = state_ref.write().await;
             s.tracks.clear();
             s.album_title.clear();
@@ -529,6 +566,9 @@ pub async fn monitor_playback_native(
         // DAC disconnected
         if engine_state == -3 {
             stop_playback_unsafe(state_ref.clone()).await;
+            if let Some(ref ly) = lyrics {
+                ly.clear().await;
+            }
             let mut s = state_ref.write().await;
             s.state = "idle".to_string();
             s.dac_name = "disconnected".to_string();
@@ -545,6 +585,9 @@ pub async fn monitor_playback_native(
         // Unrecoverable engine error
         if engine_state == -1 {
             stop_playback_unsafe(state_ref.clone()).await;
+            if let Some(ref ly) = lyrics {
+                ly.clear().await;
+            }
             let mut s = state_ref.write().await;
             s.state = "error".to_string();
             let msg = c_char_to_string(&st.error_msg);
@@ -595,7 +638,7 @@ pub async fn pause_playback(state_ref: Arc<RwLock<PlayerState>>) {
 pub async fn resume_playback(
     state_ref: Arc<RwLock<PlayerState>>,
     bluetooth: Option<Arc<BluetoothController>>,
-    modules: Option<Arc<ModuleManager>>,
+    lyrics: Option<Arc<LyricsManager>>,
 ) {
     let (should_restart, cur_track, pos) = {
         let mut s = state_ref.write().await;
@@ -619,6 +662,6 @@ pub async fn resume_playback(
     };
 
     if should_restart {
-        start_playback_unsafe(state_ref, bluetooth, modules, cur_track, pos).await;
+        start_playback_unsafe(state_ref, bluetooth, lyrics, cur_track, pos).await;
     }
 }
