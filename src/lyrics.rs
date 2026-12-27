@@ -13,8 +13,9 @@ const MAX_CACHE_ENTRIES: usize = 128;
 const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 const DEFAULT_CDPLAYER_API_URL: &str = "https://cdplayer-api.nasfurui.es";
 const ROMANIZE_TIMEOUT: Duration = Duration::from_millis(3500);
-const TRANSLATE_TIMEOUT: Duration = Duration::from_secs(45);
+const TRANSLATE_TIMEOUT: Duration = Duration::from_secs(150);
 const TRANSLATE_CHUNK_SIZE: usize = 5;
+const TRANSLATE_CONTEXT_RADIUS: usize = 2;
 
 fn cdplayer_api_base_url() -> String {
     std::env::var("CDPLAYER_API_URL")
@@ -49,6 +50,12 @@ struct TranslateRequest {
     lines: Vec<String>,
     source: &'static str,
     target: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    artist: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_lines: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -417,7 +424,7 @@ impl LyricsManager {
     }
 
     pub async fn request_translation(self: &Arc<Self>, start_time: Option<f64>) -> &'static str {
-        let (my_gen, key, base_fetched) = {
+        let (my_gen, key, base_fetched, artist_ctx, title_ctx) = {
             let mut cur = self.current.write().await;
             if cur.status != "ready" || cur.lrc.trim().is_empty() {
                 return "no_lyrics";
@@ -437,9 +444,11 @@ impl LyricsManager {
                 line_count: cur.line_count,
                 lrc: cur.lrc.clone(),
             };
+            let artist_ctx = Some(cur.artist.trim().to_string()).filter(|s| !s.is_empty());
+            let title_ctx = Some(cur.title.trim().to_string()).filter(|s| !s.is_empty());
             let gen = self.generation.load(Ordering::SeqCst);
             let k = self.current_key.read().await.clone();
-            (gen, k, fetched)
+            (gen, k, fetched, artist_ctx, title_ctx)
         };
 
         {
@@ -504,64 +513,35 @@ impl LyricsManager {
                 unique_entries.into_iter().map(|(_, text)| text).collect()
             };
 
-            let first_is_ja = ordered
-                .first()
-                .map(|s| contains_japanese(s))
-                .unwrap_or(false);
-            let mut ja_lines: Vec<String> = Vec::new();
-            let mut other_lines: Vec<String> = Vec::new();
-            for s in ordered {
-                if contains_japanese(&s) {
-                    ja_lines.push(s);
-                } else {
-                    other_lines.push(s);
-                }
-            }
-
-            let mut ja_chunks: std::collections::VecDeque<(&'static str, Vec<String>)> = ja_lines
-                .chunks(TRANSLATE_CHUNK_SIZE)
-                .map(|c| ("ja", c.to_vec()))
-                .collect();
-            let mut other_chunks: std::collections::VecDeque<(&'static str, Vec<String>)> = other_lines
-                .chunks(TRANSLATE_CHUNK_SIZE)
-                .map(|c| ("auto", c.to_vec()))
-                .collect();
-
-            let mut batches: Vec<(&'static str, Vec<String>)> = Vec::new();
-            let mut pick_ja = first_is_ja;
-            while !ja_chunks.is_empty() || !other_chunks.is_empty() {
-                if pick_ja {
-                    if let Some(b) = ja_chunks.pop_front() {
-                        batches.push(b);
-                    } else if let Some(b) = other_chunks.pop_front() {
-                        batches.push(b);
-                    }
-                } else if let Some(b) = other_chunks.pop_front() {
-                    batches.push(b);
-                } else if let Some(b) = ja_chunks.pop_front() {
-                    batches.push(b);
-                }
-                pick_ja = !pick_ja;
-            }
+            let batches =
+                build_translation_batches(&ordered, TRANSLATE_CHUNK_SIZE, TRANSLATE_CONTEXT_RADIUS);
 
             let url = format!("{}/api/translate", cdplayer_api_base_url());
             let mut tr_map: HashMap<String, String> = HashMap::new();
             let mut chunks_ok: usize = 0;
             let total_batches = batches.len();
 
-            for (bi, (source, lines)) in batches.into_iter().enumerate() {
+            for (bi, (lines, ctx_lines)) in batches.into_iter().enumerate() {
                 if mgr.generation.load(Ordering::SeqCst) != my_gen {
                     return;
                 }
                 let is_last = bi + 1 == total_batches;
+                let context_lines = if ctx_lines.is_empty() {
+                    None
+                } else {
+                    Some(ctx_lines)
+                };
                 let resp = match mgr
                     .client
                     .post(&url)
                     .timeout(TRANSLATE_TIMEOUT)
                     .json(&TranslateRequest {
                         lines: lines.clone(),
-                        source,
+                        source: "auto",
                         target: "es",
+                        artist: artist_ctx.clone(),
+                        title: title_ctx.clone(),
+                        context_lines,
                     })
                     .send()
                     .await
@@ -1923,6 +1903,34 @@ pub fn clean_artist(artist: &str) -> String {
     re_feat.replace(artist, "").trim().to_string()
 }
 
+fn build_translation_batches(
+    ordered: &[String],
+    chunk_size: usize,
+    ctx_radius: usize,
+) -> Vec<(Vec<String>, Vec<String>)> {
+    if ordered.is_empty() || chunk_size == 0 {
+        return Vec::new();
+    }
+    let mut batches = Vec::new();
+    let mut start = 0;
+    while start < ordered.len() {
+        let end = (start + chunk_size).min(ordered.len());
+        let lines = ordered[start..end].to_vec();
+        let ctx_before_start = start.saturating_sub(ctx_radius);
+        let ctx_after_end = (end + ctx_radius).min(ordered.len());
+        let mut ctx = Vec::with_capacity((start - ctx_before_start) + (ctx_after_end - end));
+        for s in &ordered[ctx_before_start..start] {
+            ctx.push(s.clone());
+        }
+        for s in &ordered[end..ctx_after_end] {
+            ctx.push(s.clone());
+        }
+        batches.push((lines, ctx));
+        start = end;
+    }
+    batches
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2118,5 +2126,22 @@ lines:
         assert_eq!(pass1, expected);
         let pass2 = apply_translation_map_to_lrc(&pass1, &tr);
         assert_eq!(pass2, expected);
+    }
+
+    #[test]
+    fn build_translation_batches_preserves_order_and_neighbor_context() {
+        let ordered: Vec<String> = (1..=8).map(|i| format!("L{i}")).collect();
+        let batches = build_translation_batches(&ordered, 5, 2);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].0, vec!["L1", "L2", "L3", "L4", "L5"]);
+        assert_eq!(batches[0].1, vec!["L6", "L7"]);
+        assert_eq!(batches[1].0, vec!["L6", "L7", "L8"]);
+        assert_eq!(batches[1].1, vec!["L4", "L5"]);
+
+        let small: Vec<String> = vec!["A".into(), "B".into()];
+        let single = build_translation_batches(&small, 5, 2);
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].0, vec!["A", "B"]);
+        assert!(single[0].1.is_empty());
     }
 }

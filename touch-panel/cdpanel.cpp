@@ -2127,9 +2127,11 @@ static void lyrics_panel(SDL_Renderer* r, const UiFonts& f, double t, Uint32 now
     int h_cur = n_act * act_step + cur_ext_h;
     int y_cur = center_y - h_cur / 2 + (int)std::lround(g_lyric_scroll_px);
 
-    // Compute pixel fill widths for ALL wrapped visual lines of the active verse
+    // Compute pixel fill widths ONLY for word-synced lyrics (spans present).
+    // Without word-sync (line-synced or plain), illuminate the entire active verse at once.
+    const bool has_word_sync = !g_active_metrics.spans.empty();
     std::vector<int> fills(n_act, 0);
-    if (!g_active_metrics.spans.empty()) {
+    if (has_word_sync) {
         for (const auto& sp : g_active_metrics.spans) {
             if (sp.line_no < 0 || sp.line_no >= n_act) continue;
             int px = 0;
@@ -2143,27 +2145,21 @@ static void lyrics_panel(SDL_Renderer* r, const UiFonts& f, double t, Uint32 now
             }
             fills[sp.line_no] = std::max(fills[sp.line_no], px);
         }
-    } else {
-        double dur = std::max(0.4, active_ln.end_t - active_ln.start_t);
-        double frac = std::clamp((t - active_ln.start_t) / dur, 0.0, 1.0);
-        int total_w = 0;
-        for (const auto& wl : g_active_metrics.lines) total_w += wl.width;
-        int rem_w = (int)(total_w * frac);
-        for (int k = 0; k < n_act; k++) {
-            int take = std::min(g_active_metrics.lines[k].width, rem_w);
-            fills[k] = std::max(0, take);
-            rem_w -= take;
-        }
     }
 
-    // Active verse: left accent bar + karaoke sweep + optional romaji + optional Spanish translation
+    // Active verse: left accent bar + karaoke sweep (word-sync) or full-line highlight + optional romaji/ES
     float cur_dist = std::fabs((float)((y_cur + h_cur / 2) - center_y));
     Uint8 cur_alpha = (Uint8)std::clamp((int)(255.0f - std::max(0.0f, cur_dist - 80.0f) * 1.0f), 90, 255);
     fill(r, 334, y_cur + 2, 4, std::max(24, h_cur - 6), g_theme_cur.accent);
     for (int k = 0; k < n_act; k++) {
-        draw_karaoke_line(r, lf.act, g_active_metrics.lines[k].text, 348, y_cur + k * act_step,
-                          fills[k], g_active_metrics.line_h, act_step,
-                          g_theme_cur.lyrics_dim, g_theme_cur.lyrics_active, cur_alpha);
+        if (has_word_sync) {
+            draw_karaoke_line(r, lf.act, g_active_metrics.lines[k].text, 348, y_cur + k * act_step,
+                              fills[k], g_active_metrics.line_h, act_step,
+                              g_theme_cur.lyrics_dim, g_theme_cur.lyrics_active, cur_alpha);
+        } else {
+            text(r, lf.act, g_active_metrics.lines[k].text, g_theme_cur.lyrics_active,
+                 348, y_cur + k * act_step, 0, false, false, cur_alpha);
+        }
     }
     int cur_y_ext = y_cur + n_act * act_step;
     if (!cur_entry.romaji_lines.empty()) {
@@ -2785,6 +2781,27 @@ static SDL_Surface* create_synthetic_preview_cover() {
     return surf;
 }
 
+static SDL_Surface* create_synthetic_light_cover() {
+    SDL_Surface* surf = SDL_CreateRGBSurfaceWithFormat(0, 480, 480, 32, SDL_PIXELFORMAT_RGBA32);
+    if (!surf) return nullptr;
+    Uint8* px = static_cast<Uint8*>(surf->pixels);
+    for (int y = 0; y < 480; y++) {
+        float ty = y / 479.0f;
+        SDL_Color row_c = lerp_color({0xF7, 0xF4, 0xD8, 255}, {0xFF, 0xFD, 0xF0, 255}, ty);
+        if (y >= 300 && y < 340) {
+            row_c = lerp_color(row_c, {0xF3, 0xD5, 0x9B, 255}, 0.55f);
+        }
+        for (int x = 0; x < 480; x++) {
+            Uint8* p = px + y * surf->pitch + x * 4;
+            p[0] = row_c.r;
+            p[1] = row_c.g;
+            p[2] = row_c.b;
+            p[3] = 255;
+        }
+    }
+    return surf;
+}
+
 enum PreviewKind {
     PREVIEW_RIP = 0,
     PREVIEW_RIP_DETAILS = 1,
@@ -2793,15 +2810,22 @@ enum PreviewKind {
     PREVIEW_RIP_MODAL1 = 4,
     PREVIEW_RIP_MODAL2 = 5,
     PREVIEW_RIP_MODAL3 = 6,
-    PREVIEW_LYRICS_ES = 7
+    PREVIEW_LYRICS_ES = 7,
+    PREVIEW_LYRICS_LINE = 8
 };
 
-static void load_preview_romaji_lyrics(Uint32 fake_now, bool with_es = false) {
+struct PreviewOpts {
+    bool no_cover = false;
+    bool light_cover = false;
+    bool long_title = false;
+};
+
+static void load_preview_romaji_lyrics(Uint32 fake_now, bool with_es = false, bool word_synced = true) {
     g_lyrics_cache.lines.clear();
     g_wrapped_lyrics.clear();
     g_lyrics_cache.loading = false;
     g_lyrics_cache.plain = false;
-    g_lyrics_cache.word_synced = true;
+    g_lyrics_cache.word_synced = word_synced;
     g_lyrics_cache.tr_loading = false;
     g_lyrics_cache.tr_ready = with_es;
     g_lyrics_cache.last_check = fake_now;
@@ -2809,25 +2833,27 @@ static void load_preview_romaji_lyrics(Uint32 fake_now, bool with_es = false) {
     g_lyric_last_cur = -1;
     g_lyric_scroll_px = 0.0f;
 
-    auto push_ws = [with_es](double t0, double t1, const std::string& full, const std::string& rom,
-                             const std::string& tr,
-                             const std::vector<std::pair<double, std::string>>& parts) {
+    auto push_ws = [with_es, word_synced](double t0, double t1, const std::string& full, const std::string& rom,
+                                          const std::string& tr,
+                                          const std::vector<std::pair<double, std::string>>& parts) {
         LyricLine ln;
         ln.start_t = t0;
         ln.end_t = t1;
         ln.full_text = full;
         ln.romaji = rom;
         if (with_es) ln.translation = tr;
-        size_t off = 0;
-        for (size_t i = 0; i < parts.size(); i++) {
-            LyricSeg sg;
-            sg.start_t = parts[i].first;
-            sg.end_t = (i + 1 < parts.size()) ? parts[i + 1].first : t1;
-            sg.byte_start = off;
-            sg.text = parts[i].second;
-            off += sg.text.size();
-            sg.byte_end = off;
-            ln.segs.push_back(std::move(sg));
+        if (word_synced) {
+            size_t off = 0;
+            for (size_t i = 0; i < parts.size(); i++) {
+                LyricSeg sg;
+                sg.start_t = parts[i].first;
+                sg.end_t = (i + 1 < parts.size()) ? parts[i + 1].first : t1;
+                sg.byte_start = off;
+                sg.text = parts[i].second;
+                off += sg.text.size();
+                sg.byte_end = off;
+                ln.segs.push_back(std::move(sg));
+            }
         }
         g_lyrics_cache.lines.push_back(std::move(ln));
     };
@@ -2844,7 +2870,8 @@ static void load_preview_romaji_lyrics(Uint32 fake_now, bool with_es = false) {
     g_wrapped_lyrics.assign(g_lyrics_cache.lines.size(), WrappedLyricEntry{});
 }
 
-static int render_preview_bmp(const char* out_path, PreviewKind kind, const UiFonts& ui_fonts) {
+static int render_preview_bmp(const char* out_path, PreviewKind kind, const UiFonts& ui_fonts,
+                              const PreviewOpts& opts) {
     SDL_Surface* canvas = SDL_CreateRGBSurfaceWithFormat(0, 800, 480, 32, SDL_PIXELFORMAT_RGBA32);
     if (!canvas) {
         std::cerr << "[Preview] Failed to create 800x480 canvas: " << SDL_GetError() << std::endl;
@@ -2857,7 +2884,9 @@ static int render_preview_bmp(const char* out_path, PreviewKind kind, const UiFo
         return 1;
     }
 
-    SDL_Surface* cov_surf = create_synthetic_preview_cover();
+    SDL_Surface* cov_surf = opts.no_cover ? nullptr
+                          : opts.light_cover ? create_synthetic_light_cover()
+                                             : create_synthetic_preview_cover();
     SDL_Texture* cov_tex = nullptr;
     if (cov_surf) {
         g_theme_cur = extract_palette_from_surface(cov_surf, make_palette_cd_default());
@@ -2923,6 +2952,11 @@ static int render_preview_bmp(const char* out_path, PreviewKind kind, const UiFo
     p.rip.album_year = "1983";
     p.rip.album_genre = "City Pop";
 
+    if (opts.long_title) {
+        p.album_title = "Timely!! — Edición Especial de Coleccionista Remasterizada 1983";
+        p.track_title = "悲しみがとまらない — Edición Especial Remasterizada (Live at Budokan 1983)";
+    }
+
     Uint32 fake_now = 1234;
     if (kind == PREVIEW_RIP) {
         g_rip_details = false;
@@ -2931,15 +2965,19 @@ static int render_preview_bmp(const char* out_path, PreviewKind kind, const UiFo
         g_rip_details = true;
         draw_rip(sr, ui_fonts, p, cov_tex, fake_now);
         g_rip_details = false;
-    } else if (kind == PREVIEW_LYRICS_ROMAJI || kind == PREVIEW_LYRICS_ES) {
+    } else if (kind == PREVIEW_LYRICS_ROMAJI || kind == PREVIEW_LYRICS_ES || kind == PREVIEW_LYRICS_LINE) {
         p.current_track = 6;
-        p.track_title = "悲しみがとまらない";
+        p.track_title = opts.long_title
+            ? "悲しみがとまらない — Edición Especial Remasterizada (Live at Budokan 1983)"
+            : "悲しみがとまらない";
         p.track_duration = 263.0;
         p.rip.active = false;
         p.rip.rip_status = "idle";
         g_show_translation = (kind == PREVIEW_LYRICS_ES);
-        load_preview_romaji_lyrics(fake_now, g_show_translation);
-        draw_player(sr, ui_fonts, p, V_CD_LYRICS, cov_tex, nullptr, 21.8, fake_now, 0.016f);
+        bool ws = (kind != PREVIEW_LYRICS_LINE);
+        double demo_t = (kind == PREVIEW_LYRICS_LINE) ? 19.6 : 21.8;
+        load_preview_romaji_lyrics(fake_now, g_show_translation, ws);
+        draw_player(sr, ui_fonts, p, V_CD_LYRICS, cov_tex, nullptr, demo_t, fake_now, 0.016f);
         g_show_translation = false;
     } else if (kind == PREVIEW_RIP_MODAL1 || kind == PREVIEW_RIP_MODAL2 || kind == PREVIEW_RIP_MODAL3) {
         p.rip.active = false;
@@ -2971,6 +3009,7 @@ int main(int argc, char* argv[]) {
     std::string preview_out;
     bool preview_mode = false;
     PreviewKind preview_kind = PREVIEW_RIP;
+    PreviewOpts preview_opts;
     for (int i = 1; i < argc; i++) {
         std::string arg = argv[i];
         if (arg == "--preview-rip" && i + 1 < argc) {
@@ -2993,6 +3032,16 @@ int main(int argc, char* argv[]) {
             preview_mode = true;
             preview_kind = PREVIEW_LYRICS_ES;
             preview_out = argv[++i];
+        } else if (arg == "--preview-lyrics-line" && i + 1 < argc) {
+            preview_mode = true;
+            preview_kind = PREVIEW_LYRICS_LINE;
+            preview_out = argv[++i];
+        } else if (arg == "--preview-no-cover") {
+            preview_opts.no_cover = true;
+        } else if (arg == "--preview-light-cover") {
+            preview_opts.light_cover = true;
+        } else if (arg == "--preview-long-title") {
+            preview_opts.long_title = true;
         } else if (arg == "--preview-rip-modal1" && i + 1 < argc) {
             preview_mode = true;
             preview_kind = PREVIEW_RIP_MODAL1;
@@ -3119,7 +3168,7 @@ int main(int argc, char* argv[]) {
     };
 
     if (preview_mode) {
-        int rc = render_preview_bmp(preview_out.c_str(), preview_kind, ui_fonts);
+        int rc = render_preview_bmp(preview_out.c_str(), preview_kind, ui_fonts, preview_opts);
         close_all_lyric_fonts();
         close_font_pair(font_title);
         close_font_pair(font_header);
@@ -3981,7 +4030,8 @@ int main(int argc, char* argv[]) {
             bool animating = (now - view_since < 350) || screen_sliding || color_animating ||
                              (std::fabs(g_lyric_scroll_px) > 0.5f) || g_play_hold_active ||
                              (now < g_lyric_toast_until) ||
-                             (view == V_LOADING) || in_lyrics_playing || (now < g_pressed_until);
+                             (view == V_LOADING) || (in_lyrics_playing && g_lyrics_cache.word_synced) ||
+                             (now < g_pressed_until);
             bool active_eq = is_playing || (view == V_PC);
             target_time = animating ? 33 : (active_eq ? 50 : 100);
         }

@@ -28,6 +28,7 @@ Before planning edits, modifying code, running hardware diagnostics, or deployin
 | `cdda_engine.c`, `cdda_engine.h`, `src/cdda_ffi.rs`, `src/cd_monitor.rs`, `src/musicbrainz.rs`, `/dev/sr0`, drive speed/noise, Enhanced CD / Mixed-Mode TOC, optical `udev` rules | `.agents/skills/cdda-optical-hardware/SKILL.md` |
 | `src/hardware.rs`, `src/playback.rs`, `src/pc_audio.rs`, `src/pc_audio_ffi.rs`, `pc_audio_engine.c`, `pc_audio_engine.h`, `pc_send/`, `src/bluetooth.rs`, `src/bin/rpi_audio_receiver.rs`, ALSA/SMSL SU-1 DAC, L/R volume/mute, UDP/TCP PC Audio, BlueZ/`bluealsa-aplay` | `.agents/skills/audio-modes-debug/SKILL.md` |
 | `src/server.rs`, `src/state.rs`, `src/lyrics.rs`, `index.html`, `app.js`, `style.css`, `visualizer.html`, `touch-panel/cdpanel.cpp`, `touch-panel/Makefile` | `.agents/skills/cdplayer-modules-ui/SKILL.md` |
+| Cualquier cambio visible en `touch-panel/cdpanel.cpp` (pantallas, botones, listas, modales, avisos, iconos, colores, fuentes, gestos o animaciones) | `.agents/skills/touch-panel-design/SKILL.md` |
 | Compiling for or deploying to `root@192.168.0.212:/home/guille/cdplayer` or `/home/guille/panel`, restarting `cdplayer.service`/`cdpanel.service`, reading Pi logs, running live API smoke tests | `.agents/skills/rpi-cdplayer-deploy/SKILL.md` |
 
 If a task spans multiple rows (for example, editing `cdda_engine.c` and deploying to the Pi), read all matching skills before acting.
