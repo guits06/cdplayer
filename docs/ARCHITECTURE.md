@@ -24,22 +24,23 @@ Dependencias del sistema enlazadas: `libasound` (`asound`) y `libm` (`m`).
 | `src/musicbrainz.rs` | Cálculo TOC (+150 frames), consulta a `musicbrainz.org/ws/2/discid/-` y portada en `coverartarchive.org`. |
 | `src/pc_audio.rs` | Servidor UDP discovery y TCP control en puerto `4010` + sesión manual legacy UDP `3000`/`3001`. |
 | `src/bluetooth.rs` | Controlador BlueZ D-Bus (`zbus`) y supervisión de `bluealsa-aplay` (incluyendo watchdog del owner D-Bus de `org.bluealsa`). |
-| `src/lyrics.rs` | `LyricsManager`: Better Lyrics Unison (`unison.betterlyrics.org`) + LRCLIB (`lrclib.net`), caché acotada en RAM y escritura atómica en `/tmp/current_lyrics.lrc`. |
+| `src/lyrics.rs` | `LyricsManager`: Better Lyrics Unison (`unison.betterlyrics.org`) + LRCLIB (`lrclib.net`), Romaji japonés (`cdplayer-api.nasfurui.es/api/romanize`), traducción progresiva al español bajo demanda (`POST /api/lyrics/translate` -> `cdplayer-api.nasfurui.es/api/translate` con LibreTranslate en caché), caché acotada en RAM y escritura atómica en `/tmp/current_lyrics.lrc` (`# romaji:`, `# tr_status:`, `# tr:`). |
+| `src/ripper.rs` | Ripeo FLAC bit-perfect en una sola pasada: consume el tee secuencial `cdda_rip_read()` (iniciado atómicamente vía `cdda_play_and_rip()`), guarda cada pista en RAM tmpfs (`/dev/shm/cdplayer_rip_tXX_<pid>.pcm`, limpieza RAII `TempPcmFile`), sube en ráfaga (`Content-Length`) a `https://cdplayer-api.nasfurui.es/api/rip/encode`, verifica `x-pcm-bytes`, `x-pcm-sha256`, `x-flac-md5` y `x-sector-aligned`, y escribe atómicamente (`.tmp` + `sync_all` + `rename`) en `/srv/data500gb/CDRIP/<Artista>/<Álbum>/<XX>.<Canción>.flac`. |
 | `src/cdda_ffi.rs`, `src/pc_audio_ffi.rs` | Enlaces `#[repr(C)]` y `extern "C"` hacia los motores C. |
 
 ## Servidores HTTP Duales
 
-- `0.0.0.0:8000` -> sirve `index.html` por defecto (panel de control web + API REST).
+- `0.0.0.0:8000` -> sirve `index.html` por defecto (panel de control web + `rip.html` editor de ripeo + API REST).
 - `0.0.0.0:8001` -> sirve `visualizer.html` por defecto (visualizador + misma API REST).
 
 ### Contrato de Endpoints (`src/server.rs`)
 
-- **GET**: `/api/status`, `/api/interfaces`, `/api/volume`, `/api/lyrics`, `/api/tracks`, `/api/play`, `/api/pause`, `/api/resume`, `/api/stop`, `/api/lookup`.
-- **POST**: `/api/speedtest`, `/api/volume`, `/api/volume/reset`, `/api/volume/mute`, `/api/play`, `/api/pause`, `/api/resume`, `/api/stop`, `/api/prev`, `/api/next`, `/api/seek`, `/api/select_interface`, `/api/pc_audio/enable`, `/api/pc_audio/disable`, `/api/bluetooth/mode`, `/api/bluetooth/enable`, `/api/bluetooth/disable`, `/api/bluetooth/toggle`, `/api/bluetooth/play_pause`, `/api/bluetooth/play`, `/api/bluetooth/pause`, `/api/bluetooth/next`, `/api/bluetooth/prev`, `/api/eject`, `/api/load`, `/api/refresh`, `/api/set_buffer`, `/api/set_release`, `/api/rip/cancel`, `/api/rip/dismiss`.
+- **GET**: `/api/status`, `/api/interfaces`, `/api/volume`, `/api/lyrics`, `/api/tracks`, `/api/play`, `/api/pause`, `/api/resume`, `/api/stop`, `/api/lookup`, `/api/rip/draft`, `/api/rip/search`, `/api/rip/cover_proxy`.
+- **POST**: `/api/speedtest`, `/api/volume`, `/api/volume/reset`, `/api/volume/mute`, `/api/lyrics/translate`, `/api/play`, `/api/pause`, `/api/resume`, `/api/stop`, `/api/prev`, `/api/next`, `/api/seek`, `/api/select_interface`, `/api/pc_audio/enable`, `/api/pc_audio/disable`, `/api/bluetooth/mode`, `/api/bluetooth/enable`, `/api/bluetooth/disable`, `/api/bluetooth/toggle`, `/api/bluetooth/play_pause`, `/api/bluetooth/play`, `/api/bluetooth/pause`, `/api/bluetooth/next`, `/api/bluetooth/prev`, `/api/eject`, `/api/load`, `/api/refresh`, `/api/set_buffer`, `/api/set_release`, `/api/rip/cover`, `/api/rip/prepare`, `/api/rip/metadata`, `/api/rip/start`, `/api/rip/cancel`, `/api/rip/dismiss`.
 
 ### Campos JSON de `/api/status` (`PlayerStateSnapshot`)
 
-`state`, `current_track`, `tracks`, `dac_name`, `elapsed_time`, `error_message`, `pc_audio_active`, `buffer_ms`, `buffer_fill_pct`, `album_title`, `album_artist`, `cover_url`, `bluetooth_active`, `bt_mode`, `bt_connected`, `bt_device_name`, `bt_title`, `bt_artist`, `bt_album`, `bt_status`, `bt_duration`, `bt_elapsed`, `vol_l`, `vol_r`, `mute_l`, `mute_r`, `bit_perfect`, `rip` (`RipStatus` anidado al final: `active`, `rip_status`, `rip_stage`, `rip_track`, `rip_track_title`, `track_pct`, `disc_pct`, `completed_tracks`, `total_tracks`, `speed_x`, `bitrate_mbps`, `eta_seconds`, `bytes_written`, `est_total_bytes`, `nfs_free_gb`, `dest_dir`, `server_label`, `format_label`, `integrity_label`, `accuraterip_ok`, `accuraterip_checked`, `accuraterip_label`, `track_states`, `rip_error`).
+`state`, `current_track`, `tracks`, `dac_name`, `elapsed_time`, `error_message`, `pc_audio_active`, `buffer_ms`, `buffer_fill_pct`, `album_title`, `album_artist`, `cover_url`, `bluetooth_active`, `bt_mode`, `bt_connected`, `bt_device_name`, `bt_title`, `bt_artist`, `bt_album`, `bt_status`, `bt_duration`, `bt_elapsed`, `vol_l`, `vol_r`, `mute_l`, `mute_r`, `bit_perfect`, `rip` (`RipStatus` anidado al final: `active`, `rip_status`, `rip_stage`, `rip_track`, `rip_track_title`, `track_pct`, `disc_pct`, `completed_tracks`, `total_tracks`, `speed_x`, `bitrate_mbps`, `eta_seconds`, `bytes_written`, `est_total_bytes`, `nfs_free_gb`, `dest_dir`, `server_label`, `format_label`, `integrity_label`, `accuraterip_ok`, `accuraterip_checked`, `accuraterip_label`, `track_states`, `rip_error`, `editor_url`, `album_year`, `album_genre`).
 
 > No renombres ni elimines claves sin verificar simultáneamente `app.js`, `visualizer.html`, `touch-panel/cdpanel.cpp` y `android_app/`.
 
@@ -55,4 +56,4 @@ Dependencias del sistema enlazadas: `libasound` (`asound`) y `libm` (`m`).
 
 ## Exclusividad Mutua de Modos
 
-Los modos **CD**, **Bluetooth (A2DP `music`)** y **PC Audio** comparten el DAC SMSL SU-1 y nunca corren en paralelo. Antes de abrir el PCM ALSA en un modo nuevo, siempre se detiene el modo anterior (`stop_playback_unsafe` detiene `cdda_stop()` y `pc_audio_stop_session()` y recolecta subprocesos fuera del runtime Tokio con `kill_children_blocking`).
+Los modos **CD**, **Bluetooth (A2DP `music`)** y **PC Audio** comparten el DAC SMSL SU-1 y nunca corren en paralelo. Antes de abrir el PCM ALSA en un modo nuevo, siempre se detiene el modo anterior (`stop_playback_unsafe` detiene `cdda_stop()` y `pc_audio_stop_session()` y recolecta subprocesos fuera del runtime Tokio con `kill_children_blocking`). Mientras `rip.active == true`, `src/server.rs` bloquea con `HTTP 409 Conflict` los cambios de pista, seek, buffer, interfaz y fuente (`/api/play` con pista/seek, `/api/prev`, `/api/next`, `/api/seek`, `/api/set_buffer`, `/api/select_interface`, `/api/pc_audio/enable`, `/api/bluetooth/enable`, `/api/bluetooth/mode` ≠ `off` y `/api/bluetooth/toggle` desde CD), manteniendo activos `/api/pause`, `/api/resume`, `/api/volume*`, `/api/eject` y `/api/rip/cancel`.

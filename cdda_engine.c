@@ -10,6 +10,7 @@
 #include <pthread.h>
 #include <sys/ioctl.h>
 #include <sys/time.h>
+#include <time.h>
 #include <linux/cdrom.h>
 #include <alsa/asoundlib.h>
 #include <glob.h>
@@ -17,8 +18,9 @@
 
 #include "cdda_engine.h"
 
-// Ring Buffer: 3500 sectors * 2352 bytes = 8,232,000 bytes (~46.6 seconds of audio)
+// Ring Buffer: 7500 sectors * 2352 bytes = 17,640,000 bytes (~100 seconds of audio)
 #define RING_BUF_BYTES (RING_BUFFER_SECTORS * CD_FRAME_SIZE)
+#define RIP_RING_BYTES (RIP_RING_SECTORS * CD_FRAME_SIZE)
 #define READ_BATCH_SECTORS 16 // Read 16 sectors (~37.6 KB) per batch
 #define READ_BATCH_BYTES (READ_BATCH_SECTORS * CD_FRAME_SIZE)
 
@@ -32,6 +34,21 @@ typedef struct {
     pthread_cond_t not_empty;
     pthread_cond_t not_full;
 } RingBuffer;
+
+// Leaf-locked single-pass rip tee ring buffer (~4.6 MiB, ~27.3 s of audio)
+typedef struct {
+    uint8_t data[RIP_RING_BYTES];
+    size_t write_pos;
+    size_t read_pos;
+    size_t count;
+    bool active;
+    bool eof;
+    int error_code; // 0 = ok, -1 = optical/unreadable sector, -2 = stopped/ejected/DAC error
+    char error_msg[256];
+    pthread_mutex_t mutex;
+    pthread_cond_t not_empty; // initialized with CLOCK_MONOTONIC
+    pthread_cond_t not_full;
+} RipRingBuffer;
 
 typedef struct {
     char device_path[256];
@@ -73,6 +90,7 @@ typedef struct {
     pthread_mutex_t io_mutex;
 
     RingBuffer ring;
+    RipRingBuffer rip_ring;
 } EngineState;
 
 static EngineState g_engine = {0};
@@ -183,6 +201,109 @@ static int ring_fill_percentage(RingBuffer* rb) {
     return pct;
 }
 
+// --- SINGLE-PASS RIP TEE RING BUFFER (leaf lock: never acquires other mutexes) ---
+
+static void rip_ring_init(RipRingBuffer* rb) {
+    rb->write_pos = 0;
+    rb->read_pos = 0;
+    rb->count = 0;
+    rb->active = false;
+    rb->eof = false;
+    rb->error_code = 0;
+    rb->error_msg[0] = '\0';
+    pthread_mutex_init(&rb->mutex, NULL);
+    pthread_cond_init(&rb->not_full, NULL);
+
+    pthread_condattr_t cattr;
+    pthread_condattr_init(&cattr);
+    pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+    pthread_cond_init(&rb->not_empty, &cattr);
+    pthread_condattr_destroy(&cattr);
+}
+
+static void rip_ring_destroy(RipRingBuffer* rb) {
+    pthread_mutex_destroy(&rb->mutex);
+    pthread_cond_destroy(&rb->not_empty);
+    pthread_cond_destroy(&rb->not_full);
+}
+
+static void rip_ring_reset(RipRingBuffer* rb, bool enable) {
+    pthread_mutex_lock(&rb->mutex);
+    rb->write_pos = 0;
+    rb->read_pos = 0;
+    rb->count = 0;
+    rb->eof = false;
+    rb->error_code = 0;
+    rb->error_msg[0] = '\0';
+    rb->active = enable;
+    pthread_cond_broadcast(&rb->not_full);
+    pthread_cond_broadcast(&rb->not_empty);
+    pthread_mutex_unlock(&rb->mutex);
+}
+
+static bool rip_ring_is_active(RipRingBuffer* rb) {
+    pthread_mutex_lock(&rb->mutex);
+    bool act = rb->active;
+    pthread_mutex_unlock(&rb->mutex);
+    return act;
+}
+
+static void rip_ring_set_eof(RipRingBuffer* rb) {
+    pthread_mutex_lock(&rb->mutex);
+    if (rb->active) {
+        rb->eof = true;
+        rb->active = false;
+        pthread_cond_broadcast(&rb->not_empty);
+    }
+    pthread_mutex_unlock(&rb->mutex);
+}
+
+static void rip_ring_set_error(RipRingBuffer* rb, int code, const char* msg) {
+    pthread_mutex_lock(&rb->mutex);
+    if ((rb->active || rb->count > 0) && !rb->eof && rb->error_code == 0) {
+        rb->error_code = code;
+        snprintf(rb->error_msg, sizeof(rb->error_msg), "%s", msg ? msg : "Error de ripeo");
+        rb->active = false;
+        pthread_cond_broadcast(&rb->not_empty);
+        pthread_cond_broadcast(&rb->not_full);
+    }
+    pthread_mutex_unlock(&rb->mutex);
+}
+
+static void rip_ring_write(RipRingBuffer* rb, const uint8_t* src, size_t bytes, volatile bool* stop_flag) {
+    size_t written = 0;
+    while (written < bytes) {
+        pthread_mutex_lock(&rb->mutex);
+        while (rb->count >= RIP_RING_BYTES && rb->active && !(*stop_flag)) {
+            pthread_cond_wait(&rb->not_full, &rb->mutex);
+        }
+        if (!rb->active || *stop_flag) {
+            pthread_mutex_unlock(&rb->mutex);
+            break;
+        }
+
+        size_t available = RIP_RING_BYTES - rb->count;
+        size_t to_write = bytes - written;
+        if (to_write > available) to_write = available;
+
+        size_t part1 = RIP_RING_BYTES - rb->write_pos;
+        if (part1 > to_write) part1 = to_write;
+        size_t part2 = to_write - part1;
+
+        memcpy(rb->data + rb->write_pos, src + written, part1);
+        if (part2 > 0) {
+            memcpy(rb->data, src + written + part1, part2);
+        }
+
+        rb->write_pos = (rb->write_pos + to_write) % RIP_RING_BYTES;
+        rb->count += to_write;
+        written += to_write;
+
+        pthread_cond_signal(&rb->not_empty);
+        pthread_mutex_unlock(&rb->mutex);
+    }
+}
+
 // --- HARDWARE SPEED & LOW-LEVEL ACCESS ---
 
 static int set_hardware_speed(int fd, int speed) {
@@ -219,18 +340,16 @@ static bool is_disc_removed_fd(int fd) {
     return true; // Confirmed removed 5 consecutive times
 }
 
-// Read raw CDDA sectors via Linux ioctl CDROMREADAUDIO or SCSI MMC-3 fallback
-static int read_cdda_sectors(int fd, int start_lba, int nframes, uint8_t* out_buffer) {
-    pthread_mutex_lock(&g_engine.io_mutex);
+// Read raw CDDA sectors via Linux ioctl CDROMREADAUDIO or SCSI MMC-3 fallback (caller holds io_mutex)
+static int read_cdda_sectors_unlocked(int fd, int start_lba, int nframes, uint8_t* out_buffer) {
     struct cdrom_read_audio ra;
     ra.addr.lba = start_lba;
     ra.addr_format = CDROM_LBA;
     ra.nframes = nframes;
     ra.buf = out_buffer;
-    
+
     int ret = ioctl(fd, CDROMREADAUDIO, &ra);
     if (ret == 0) {
-        pthread_mutex_unlock(&g_engine.io_mutex);
         return nframes;
     }
 
@@ -254,8 +373,14 @@ static int read_cdda_sectors(int fd, int start_lba, int nframes, uint8_t* out_bu
     cgc.timeout = 3000;
 
     ret = ioctl(fd, CDROM_SEND_PACKET, &cgc);
-    pthread_mutex_unlock(&g_engine.io_mutex);
     return (ret == 0) ? nframes : -1;
+}
+
+static int read_cdda_sectors(int fd, int start_lba, int nframes, uint8_t* out_buffer) {
+    pthread_mutex_lock(&g_engine.io_mutex);
+    int ret = read_cdda_sectors_unlocked(fd, start_lba, nframes, out_buffer);
+    pthread_mutex_unlock(&g_engine.io_mutex);
+    return ret;
 }
 
 // Read CD-TEXT directly from Lead-In via SCSI MMC READ TOC/PMA/ATIP (Format 0x05)
@@ -544,8 +669,9 @@ static void* reader_thread_func(void* arg) {
                 g_engine.current_read_lba = next_trk->start_lba;
                 g_engine.reader_end_lba = next_trk->start_lba + next_trk->total_sectors;
             } else {
-                // Last track completed: signal EOF to ring buffer
+                // Last track completed: signal EOF to playback and rip ring buffers
                 ring_set_eof(&g_engine.ring);
+                rip_ring_set_eof(&g_engine.rip_ring);
                 break;
             }
         }
@@ -577,6 +703,7 @@ static void* reader_thread_func(void* arg) {
         int sectors_read = read_cdda_sectors(fd, g_engine.current_read_lba, to_read, batch_buf);
         if (sectors_read <= 0) {
             int read_errno = errno;
+            bool rip_on = rip_ring_is_active(&g_engine.rip_ring);
 
             // Wait if drive is spinning up / transitioning (CDS_DRIVE_NOT_READY)
             for (int w = 0; w < 20 && !g_engine.stop_requested; w++) {
@@ -591,7 +718,8 @@ static void* reader_thread_func(void* arg) {
 
             // Fallback to single-sector retry for scratched/damaged sectors
             bool recovered = false;
-            for (int r = 0; r < 6 && !g_engine.stop_requested; r++) {
+            int max_retries = rip_on ? 8 : 6;
+            for (int r = 0; r < max_retries && !g_engine.stop_requested; r++) {
                 usleep(80000);
                 sectors_read = read_cdda_sectors(fd, g_engine.current_read_lba, 1, batch_buf);
                 if (sectors_read > 0) {
@@ -635,6 +763,7 @@ static void* reader_thread_func(void* arg) {
                     fprintf(stderr, "[cdda_engine] Disc confirmed removed (status=%d, errno=%d)\n", st, err);
                     fflush(stderr);
 
+                    rip_ring_set_error(&g_engine.rip_ring, -2, "Disco expulsado");
                     pthread_mutex_lock(&g_engine.state_mutex);
                     snprintf(g_engine.error_msg, sizeof(g_engine.error_msg), "Disco expulsado");
                     g_engine.state = -2;
@@ -646,8 +775,15 @@ static void* reader_thread_func(void* arg) {
                     pthread_mutex_unlock(&g_engine.ring.mutex);
                     break;
                 }
+                if (rip_on) {
+                    // Never conceal failed sectors with zeros into a bit-perfect FLAC rip
+                    char rip_err[256];
+                    snprintf(rip_err, sizeof(rip_err), "Sector ilegible en LBA %d", g_engine.current_read_lba);
+                    rip_ring_set_error(&g_engine.rip_ring, -1, rip_err);
+                }
                 consecutive_sector_failures++;
                 if (consecutive_sector_failures > 75) { // > 1 second of completely unreadable disc
+                    rip_ring_set_error(&g_engine.rip_ring, -1, "Error de lectura óptica");
                     pthread_mutex_lock(&g_engine.state_mutex);
                     snprintf(g_engine.error_msg, sizeof(g_engine.error_msg), "Error de lectura óptica en sector %d", g_engine.current_read_lba);
                     g_engine.state = -1;
@@ -667,6 +803,9 @@ static void* reader_thread_func(void* arg) {
 
         size_t bytes = (size_t)sectors_read * CD_FRAME_SIZE;
         ring_write(&g_engine.ring, batch_buf, bytes, &g_engine.stop_requested);
+        if (!g_engine.stop_requested && rip_ring_is_active(&g_engine.rip_ring)) {
+            rip_ring_write(&g_engine.rip_ring, batch_buf, bytes, &g_engine.stop_requested);
+        }
 
         g_engine.current_read_lba += sectors_read;
     }
@@ -779,6 +918,7 @@ static void* player_thread_func(void* arg) {
             g_engine.stop_requested = true;
             pthread_cond_broadcast(&g_engine.ring.not_full);
             pthread_mutex_unlock(&g_engine.ring.mutex);
+            rip_ring_set_error(&g_engine.rip_ring, -2, "DAC no disponible durante la reproducción");
             return NULL;
         }
     }
@@ -920,6 +1060,7 @@ static void* player_thread_func(void* arg) {
                     g_engine.state = -3;
                     pthread_mutex_unlock(&g_engine.state_mutex);
                     dac_err = true;
+                    rip_ring_set_error(&g_engine.rip_ring, -2, "DAC no disponible durante la reproducción");
                     break;
                 }
             } else {
@@ -964,6 +1105,9 @@ static void stop_worker_threads_locked(void) {
     pthread_cond_broadcast(&g_engine.ring.not_full);
     pthread_mutex_unlock(&g_engine.ring.mutex);
 
+    // No-op if clean EOF already signaled; otherwise wakes reader & spooler immediately
+    rip_ring_set_error(&g_engine.rip_ring, -2, "Reproducción detenida");
+
     pthread_t rt = g_engine.reader_thread;
     pthread_t pt = g_engine.player_thread;
 
@@ -995,6 +1139,7 @@ int cdda_init(const char* device_path, int speed_x) {
         pthread_mutex_destroy(&g_engine.ring.mutex);
         pthread_cond_destroy(&g_engine.ring.not_empty);
         pthread_cond_destroy(&g_engine.ring.not_full);
+        rip_ring_destroy(&g_engine.rip_ring);
     }
 
     memset(&g_engine, 0, sizeof(g_engine));
@@ -1009,6 +1154,7 @@ int cdda_init(const char* device_path, int speed_x) {
     pthread_mutex_init(&g_engine.io_mutex, NULL);
 
     ring_init(&g_engine.ring);
+    rip_ring_init(&g_engine.rip_ring);
 
     g_engine.cd_fd = -1;
     g_engine.speed_x = (speed_x > 0) ? speed_x : 2;
@@ -1073,7 +1219,7 @@ int cdda_read_disc_info(CDDiscInfo* out_info) {
     return ret;
 }
 
-int cdda_play(int track, double seek_sec, const char* alsa_device) {
+static int cdda_play_internal(int track, double seek_sec, const char* alsa_device, int enable_rip) {
     pthread_mutex_lock(&g_engine.lifecycle_mutex);
     pthread_mutex_lock(&g_engine.state_mutex);
 
@@ -1091,8 +1237,12 @@ int cdda_play(int track, double seek_sec, const char* alsa_device) {
 
     // Validate existing cd_fd still has a disc
     if (g_engine.cd_fd >= 0 && is_disc_removed_fd(g_engine.cd_fd)) {
-        close(g_engine.cd_fd);
-        g_engine.cd_fd = -1;
+        pthread_mutex_lock(&g_engine.io_mutex);
+        if (g_engine.cd_fd >= 0) {
+            close(g_engine.cd_fd);
+            g_engine.cd_fd = -1;
+        }
+        pthread_mutex_unlock(&g_engine.io_mutex);
         memset(&g_engine.disc_info, 0, sizeof(g_engine.disc_info));
     }
 
@@ -1107,7 +1257,9 @@ int cdda_play(int track, double seek_sec, const char* alsa_device) {
             pthread_mutex_unlock(&g_engine.lifecycle_mutex);
             return -2;
         }
+        pthread_mutex_lock(&g_engine.io_mutex);
         g_engine.cd_fd = fd;
+        pthread_mutex_unlock(&g_engine.io_mutex);
         freshly_opened = true;
     }
 
@@ -1146,6 +1298,7 @@ int cdda_play(int track, double seek_sec, const char* alsa_device) {
     g_engine.reader_end_lba = trk->start_lba + trk->total_sectors;
 
     ring_reset(&g_engine.ring);
+    rip_ring_reset(&g_engine.rip_ring, enable_rip != 0);
 
     g_engine.state = 3; // Starting
     g_engine.threads_running = true;
@@ -1156,6 +1309,14 @@ int cdda_play(int track, double seek_sec, const char* alsa_device) {
     pthread_mutex_unlock(&g_engine.state_mutex);
     pthread_mutex_unlock(&g_engine.lifecycle_mutex);
     return 0;
+}
+
+int cdda_play(int track, double seek_sec, const char* alsa_device) {
+    return cdda_play_internal(track, seek_sec, alsa_device, 0);
+}
+
+int cdda_play_and_rip(int track, double seek_sec, const char* alsa_device) {
+    return cdda_play_internal(track, seek_sec, alsa_device, 1);
 }
 
 int cdda_pause(void) {
@@ -1184,11 +1345,13 @@ int cdda_stop(void) {
     stop_worker_threads_locked();
 
     // Close drive descriptor on explicit stop or eject
+    pthread_mutex_lock(&g_engine.io_mutex);
     if (g_engine.cd_fd >= 0) {
         ioctl(g_engine.cd_fd, CDROM_LOCKDOOR, 0);
         close(g_engine.cd_fd);
         g_engine.cd_fd = -1;
     }
+    pthread_mutex_unlock(&g_engine.io_mutex);
     memset(&g_engine.disc_info, 0, sizeof(g_engine.disc_info));
     g_engine.state = 0; // Idle
     pthread_mutex_unlock(&g_engine.state_mutex);
@@ -1249,6 +1412,91 @@ int cdda_get_status(CDStatus* out_status) {
     return 0;
 }
 
+int cdda_rip_read(unsigned char* out_buf, int max_bytes, int timeout_ms) {
+    if (!g_engine.initialized || !out_buf || max_bytes <= 0) {
+        return -1;
+    }
+
+    RipRingBuffer* rb = &g_engine.rip_ring;
+    pthread_mutex_lock(&rb->mutex);
+    while (rb->count == 0 && rb->active && !rb->eof && rb->error_code == 0) {
+        if (timeout_ms > 0) {
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            ts.tv_sec += timeout_ms / 1000;
+            ts.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+            if (ts.tv_nsec >= 1000000000L) {
+                ts.tv_sec += 1;
+                ts.tv_nsec -= 1000000000L;
+            }
+            int rc = pthread_cond_timedwait(&rb->not_empty, &rb->mutex, &ts);
+            if (rc == ETIMEDOUT) {
+                pthread_mutex_unlock(&rb->mutex);
+                return -2;
+            }
+        } else {
+            pthread_cond_wait(&rb->not_empty, &rb->mutex);
+        }
+    }
+
+    if (rb->count > 0) {
+        size_t to_read = (size_t)max_bytes;
+        if (to_read > rb->count) to_read = rb->count;
+
+        size_t part1 = RIP_RING_BYTES - rb->read_pos;
+        if (part1 > to_read) part1 = to_read;
+        size_t part2 = to_read - part1;
+
+        memcpy(out_buf, rb->data + rb->read_pos, part1);
+        if (part2 > 0) {
+            memcpy(out_buf + part1, rb->data, part2);
+        }
+
+        rb->read_pos = (rb->read_pos + to_read) % RIP_RING_BYTES;
+        rb->count -= to_read;
+        pthread_cond_signal(&rb->not_full);
+        pthread_mutex_unlock(&rb->mutex);
+        return (int)to_read;
+    }
+
+    if (rb->eof && rb->error_code == 0) {
+        pthread_mutex_unlock(&rb->mutex);
+        return 0;
+    }
+
+    pthread_mutex_unlock(&rb->mutex);
+    return -1;
+}
+
+int cdda_rip_get_error(char* out_msg, int max_len) {
+    if (!g_engine.initialized) {
+        return 0;
+    }
+    RipRingBuffer* rb = &g_engine.rip_ring;
+    pthread_mutex_lock(&rb->mutex);
+    int code = rb->error_code;
+    if (out_msg && max_len > 0) {
+        snprintf(out_msg, (size_t)max_len, "%s", rb->error_msg);
+    }
+    pthread_mutex_unlock(&rb->mutex);
+    return code;
+}
+
+void cdda_rip_stop(void) {
+    if (!g_engine.initialized) {
+        return;
+    }
+    RipRingBuffer* rb = &g_engine.rip_ring;
+    pthread_mutex_lock(&rb->mutex);
+    rb->active = false;
+    if (!rb->eof && rb->error_code == 0) {
+        rb->error_code = -2;
+    }
+    pthread_cond_broadcast(&rb->not_empty);
+    pthread_cond_broadcast(&rb->not_full);
+    pthread_mutex_unlock(&rb->mutex);
+}
+
 int cdda_set_channel_volume(int vol_l, int vol_r) {
     if (vol_l < 0) vol_l = 0;
     if (vol_l > 100) vol_l = 100;
@@ -1287,4 +1535,5 @@ void cdda_close(void) {
     pthread_mutex_destroy(&g_engine.ring.mutex);
     pthread_cond_destroy(&g_engine.ring.not_empty);
     pthread_cond_destroy(&g_engine.ring.not_full);
+    rip_ring_destroy(&g_engine.rip_ring);
 }

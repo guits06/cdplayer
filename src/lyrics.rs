@@ -11,6 +11,51 @@ pub const LYRICS_LRC_PATH: &str = "/tmp/current_lyrics.lrc";
 const LYRICS_LRC_TMP_PATH: &str = "/tmp/current_lyrics.lrc.tmp";
 const MAX_CACHE_ENTRIES: usize = 128;
 const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+const DEFAULT_CDPLAYER_API_URL: &str = "https://cdplayer-api.nasfurui.es";
+const ROMANIZE_TIMEOUT: Duration = Duration::from_millis(3500);
+const TRANSLATE_TIMEOUT: Duration = Duration::from_secs(45);
+const TRANSLATE_CHUNK_SIZE: usize = 5;
+
+fn cdplayer_api_base_url() -> String {
+    std::env::var("CDPLAYER_API_URL")
+        .ok()
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| DEFAULT_CDPLAYER_API_URL.to_string())
+}
+
+#[derive(Serialize)]
+struct RomanizeRequest {
+    lines: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct RomanizeResponse {
+    #[serde(default)]
+    results: Vec<RomanizeItem>,
+}
+
+#[derive(Deserialize)]
+struct RomanizeItem {
+    text: String,
+    #[serde(default)]
+    has_japanese: bool,
+    #[serde(default)]
+    romaji: String,
+}
+
+#[derive(Serialize)]
+struct TranslateRequest {
+    lines: Vec<String>,
+    source: &'static str,
+    target: &'static str,
+}
+
+#[derive(Deserialize)]
+struct TranslateResponse {
+    #[serde(default)]
+    translations: Vec<String>,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LyricsSnapshot {
@@ -18,6 +63,7 @@ pub struct LyricsSnapshot {
     pub source: String, // "" | "Better Lyrics (Unison)" | "LRCLib" | "LRCLib (Word-Sync)"
     pub synced: bool,
     pub word_synced: bool,
+    pub tr_status: String, // "" | "loading" | "ready"
     pub artist: String,
     pub title: String,
     pub album: String,
@@ -32,6 +78,7 @@ impl Default for LyricsSnapshot {
             source: String::new(),
             synced: false,
             word_synced: false,
+            tr_status: String::new(),
             artist: String::new(),
             title: String::new(),
             album: String::new(),
@@ -46,6 +93,7 @@ struct FetchedLyrics {
     source: String,
     synced: bool,
     word_synced: bool,
+    tr_status: String,
     line_count: usize,
     lrc: String,
 }
@@ -146,6 +194,9 @@ fn format_lrc_file(fetched: &FetchedLyrics) -> String {
     if !fetched.synced {
         header.push_str("# status: plain\n");
     }
+    if !fetched.tr_status.is_empty() {
+        header.push_str(&format!("# tr_status: {}\n", fetched.tr_status));
+    }
     format!("{}{}", header, fetched.lrc)
 }
 
@@ -226,6 +277,7 @@ impl LyricsManager {
                             source: fetched.source.clone(),
                             synced: fetched.synced,
                             word_synced: fetched.word_synced,
+                            tr_status: fetched.tr_status.clone(),
                             artist: artist_trimmed.to_string(),
                             title: title_trimmed.to_string(),
                             album: album_trimmed.to_string(),
@@ -239,6 +291,7 @@ impl LyricsManager {
                             source: String::new(),
                             synced: false,
                             word_synced: false,
+                            tr_status: String::new(),
                             artist: artist_trimmed.to_string(),
                             title: title_trimmed.to_string(),
                             album: album_trimmed.to_string(),
@@ -262,6 +315,7 @@ impl LyricsManager {
                 source: String::new(),
                 synced: false,
                 word_synced: false,
+                tr_status: String::new(),
                 artist: artist_trimmed.to_string(),
                 title: title_trimmed.to_string(),
                 album: album_trimmed.to_string(),
@@ -276,9 +330,13 @@ impl LyricsManager {
         let album_s = album_trimmed.to_string();
 
         tokio::spawn(async move {
-            let fetched = mgr
+            let mut fetched = mgr
                 .fetch_best_lyrics(&artist_s, &title_s, &album_s, duration_sec)
                 .await;
+
+            if let Some(ref mut data) = fetched {
+                data.lrc = mgr.enrich_lrc_with_romaji(&data.lrc).await;
+            }
 
             // Update bounded cache
             {
@@ -329,6 +387,7 @@ impl LyricsManager {
                         source: data.source,
                         synced: data.synced,
                         word_synced: data.word_synced,
+                        tr_status: data.tr_status,
                         artist: artist_s,
                         title: title_s,
                         album: album_s,
@@ -345,6 +404,7 @@ impl LyricsManager {
                         source: String::new(),
                         synced: false,
                         word_synced: false,
+                        tr_status: String::new(),
                         artist: artist_s,
                         title: title_s,
                         album: album_s,
@@ -354,6 +414,322 @@ impl LyricsManager {
                 }
             }
         });
+    }
+
+    pub async fn request_translation(self: &Arc<Self>, start_time: Option<f64>) -> &'static str {
+        let (my_gen, key, base_fetched) = {
+            let mut cur = self.current.write().await;
+            if cur.status != "ready" || cur.lrc.trim().is_empty() {
+                return "no_lyrics";
+            }
+            if cur.tr_status == "ready" {
+                return "ready";
+            }
+            if cur.tr_status == "loading" {
+                return "translating";
+            }
+            cur.tr_status = "loading".to_string();
+            let fetched = FetchedLyrics {
+                source: cur.source.clone(),
+                synced: cur.synced,
+                word_synced: cur.word_synced,
+                tr_status: "loading".to_string(),
+                line_count: cur.line_count,
+                lrc: cur.lrc.clone(),
+            };
+            let gen = self.generation.load(Ordering::SeqCst);
+            let k = self.current_key.read().await.clone();
+            (gen, k, fetched)
+        };
+
+        {
+            let mut cache = self.cache.write().await;
+            if let Some(entry) = cache.get_mut(&key) {
+                if let Some(ref mut data) = entry.data {
+                    data.tr_status = "loading".to_string();
+                }
+            }
+        }
+        write_lrc_atomic(&format_lrc_file(&base_fetched));
+
+        let mgr = Arc::clone(self);
+        tokio::spawn(async move {
+            let base_lrc = base_fetched.lrc.clone();
+            let mut unique_entries: Vec<(f64, String)> = Vec::new();
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+            for raw_line in base_lrc.lines() {
+                let Some(plain) = extract_lrc_plain_text(raw_line) else {
+                    continue;
+                };
+                if seen.insert(plain.clone()) {
+                    let ts = extract_lrc_timestamp(raw_line).unwrap_or(0.0);
+                    unique_entries.push((ts, plain));
+                }
+            }
+
+            if unique_entries.is_empty() {
+                if mgr.generation.load(Ordering::SeqCst) == my_gen {
+                    let mut final_f = base_fetched;
+                    final_f.tr_status = "ready".to_string();
+                    {
+                        let mut cur = mgr.current.write().await;
+                        cur.tr_status = "ready".to_string();
+                    }
+                    {
+                        let mut cache = mgr.cache.write().await;
+                        if let Some(entry) = cache.get_mut(&key) {
+                            if let Some(ref mut data) = entry.data {
+                                data.tr_status = "ready".to_string();
+                            }
+                        }
+                    }
+                    write_lrc_atomic(&format_lrc_file(&final_f));
+                }
+                return;
+            }
+
+            let ordered: Vec<String> = if let Some(st) = start_time {
+                let mut after = Vec::new();
+                let mut before = Vec::new();
+                for (ts, text) in unique_entries {
+                    if ts >= st - 3.0 {
+                        after.push(text);
+                    } else {
+                        before.push(text);
+                    }
+                }
+                after.into_iter().chain(before).collect()
+            } else {
+                unique_entries.into_iter().map(|(_, text)| text).collect()
+            };
+
+            let first_is_ja = ordered
+                .first()
+                .map(|s| contains_japanese(s))
+                .unwrap_or(false);
+            let mut ja_lines: Vec<String> = Vec::new();
+            let mut other_lines: Vec<String> = Vec::new();
+            for s in ordered {
+                if contains_japanese(&s) {
+                    ja_lines.push(s);
+                } else {
+                    other_lines.push(s);
+                }
+            }
+
+            let mut ja_chunks: std::collections::VecDeque<(&'static str, Vec<String>)> = ja_lines
+                .chunks(TRANSLATE_CHUNK_SIZE)
+                .map(|c| ("ja", c.to_vec()))
+                .collect();
+            let mut other_chunks: std::collections::VecDeque<(&'static str, Vec<String>)> = other_lines
+                .chunks(TRANSLATE_CHUNK_SIZE)
+                .map(|c| ("auto", c.to_vec()))
+                .collect();
+
+            let mut batches: Vec<(&'static str, Vec<String>)> = Vec::new();
+            let mut pick_ja = first_is_ja;
+            while !ja_chunks.is_empty() || !other_chunks.is_empty() {
+                if pick_ja {
+                    if let Some(b) = ja_chunks.pop_front() {
+                        batches.push(b);
+                    } else if let Some(b) = other_chunks.pop_front() {
+                        batches.push(b);
+                    }
+                } else if let Some(b) = other_chunks.pop_front() {
+                    batches.push(b);
+                } else if let Some(b) = ja_chunks.pop_front() {
+                    batches.push(b);
+                }
+                pick_ja = !pick_ja;
+            }
+
+            let url = format!("{}/api/translate", cdplayer_api_base_url());
+            let mut tr_map: HashMap<String, String> = HashMap::new();
+            let mut chunks_ok: usize = 0;
+            let total_batches = batches.len();
+
+            for (bi, (source, lines)) in batches.into_iter().enumerate() {
+                if mgr.generation.load(Ordering::SeqCst) != my_gen {
+                    return;
+                }
+                let is_last = bi + 1 == total_batches;
+                let resp = match mgr
+                    .client
+                    .post(&url)
+                    .timeout(TRANSLATE_TIMEOUT)
+                    .json(&TranslateRequest {
+                        lines: lines.clone(),
+                        source,
+                        target: "es",
+                    })
+                    .send()
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        tracing::warn!("[Lyrics] Translate API error ({}): {}", url, e);
+                        continue;
+                    }
+                };
+                if !resp.status().is_success() {
+                    tracing::warn!("[Lyrics] Translate API devolvió HTTP {}", resp.status());
+                    continue;
+                }
+                let parsed: TranslateResponse = match resp.json().await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        tracing::warn!("[Lyrics] Respuesta inválida de Translate API: {}", e);
+                        continue;
+                    }
+                };
+
+                for (orig, tr) in lines.into_iter().zip(parsed.translations.into_iter()) {
+                    let t = tr.trim();
+                    if !t.is_empty() && !t.eq_ignore_ascii_case(orig.trim()) {
+                        tr_map.insert(orig, t.to_string());
+                    }
+                }
+                chunks_ok += 1;
+
+                if mgr.generation.load(Ordering::SeqCst) != my_gen {
+                    return;
+                }
+
+                let merged = apply_translation_map_to_lrc(&base_lrc, &tr_map);
+                let next_status = if is_last { "ready" } else { "loading" };
+                let updated = FetchedLyrics {
+                    source: base_fetched.source.clone(),
+                    synced: base_fetched.synced,
+                    word_synced: base_fetched.word_synced,
+                    tr_status: next_status.to_string(),
+                    line_count: base_fetched.line_count,
+                    lrc: merged.clone(),
+                };
+                {
+                    let mut cur = mgr.current.write().await;
+                    cur.lrc = merged.clone();
+                    cur.tr_status = next_status.to_string();
+                }
+                {
+                    let mut cache = mgr.cache.write().await;
+                    if let Some(entry) = cache.get_mut(&key) {
+                        if let Some(ref mut data) = entry.data {
+                            data.lrc = merged;
+                            data.tr_status = next_status.to_string();
+                        }
+                    }
+                }
+                write_lrc_atomic(&format_lrc_file(&updated));
+            }
+
+            if mgr.generation.load(Ordering::SeqCst) != my_gen {
+                return;
+            }
+
+            let final_status = if chunks_ok > 0 { "ready" } else { "" };
+            let final_lrc = if chunks_ok > 0 {
+                apply_translation_map_to_lrc(&base_lrc, &tr_map)
+            } else {
+                base_lrc
+            };
+            let final_fetched = FetchedLyrics {
+                source: base_fetched.source,
+                synced: base_fetched.synced,
+                word_synced: base_fetched.word_synced,
+                tr_status: final_status.to_string(),
+                line_count: base_fetched.line_count,
+                lrc: final_lrc.clone(),
+            };
+            {
+                let mut cur = mgr.current.write().await;
+                cur.lrc = final_lrc.clone();
+                cur.tr_status = final_status.to_string();
+            }
+            {
+                let mut cache = mgr.cache.write().await;
+                if let Some(entry) = cache.get_mut(&key) {
+                    if let Some(ref mut data) = entry.data {
+                        data.lrc = final_lrc;
+                        data.tr_status = final_status.to_string();
+                    }
+                }
+            }
+            write_lrc_atomic(&format_lrc_file(&final_fetched));
+            if chunks_ok > 0 {
+                tracing::info!(
+                    "[Lyrics] Traducción ES completada ({} líneas traducidas, {} lotes).",
+                    tr_map.len(),
+                    chunks_ok
+                );
+            }
+        });
+
+        "translating"
+    }
+
+    async fn enrich_lrc_with_romaji(&self, lrc: &str) -> String {
+        let mut unique_lines: Vec<String> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        for raw_line in lrc.lines() {
+            let Some(plain) = extract_lrc_plain_text(raw_line) else {
+                continue;
+            };
+            if contains_japanese(&plain) && seen.insert(plain.clone()) {
+                unique_lines.push(plain);
+            }
+        }
+
+        if unique_lines.is_empty() {
+            return lrc.to_string();
+        }
+
+        let url = format!("{}/api/romanize", cdplayer_api_base_url());
+
+        let resp = match self
+            .client
+            .post(&url)
+            .timeout(ROMANIZE_TIMEOUT)
+            .json(&RomanizeRequest {
+                lines: unique_lines,
+            })
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!("[Lyrics] Romaji API no disponible ({}): {}", url, e);
+                return lrc.to_string();
+            }
+        };
+
+        if !resp.status().is_success() {
+            tracing::warn!("[Lyrics] Romaji API devolvió HTTP {}", resp.status());
+            return lrc.to_string();
+        }
+
+        let parsed: RomanizeResponse = match resp.json().await {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!("[Lyrics] Respuesta inválida de Romaji API: {}", e);
+                return lrc.to_string();
+            }
+        };
+
+        let mut map: HashMap<String, String> = HashMap::new();
+        for item in parsed.results {
+            let rom = item.romaji.trim();
+            if item.has_japanese && !rom.is_empty() {
+                map.insert(item.text.trim().to_string(), rom.to_string());
+            }
+        }
+
+        if map.is_empty() {
+            return lrc.to_string();
+        }
+
+        apply_romaji_map_to_lrc(lrc, &map)
     }
 
     async fn fetch_best_lyrics(
@@ -475,6 +851,7 @@ impl LyricsManager {
                         source: "Better Lyrics (Unison)".to_string(),
                         synced: true,
                         word_synced,
+                        tr_status: String::new(),
                         line_count: count,
                         lrc,
                     })
@@ -489,6 +866,7 @@ impl LyricsManager {
                         source: "Better Lyrics (Unison)".to_string(),
                         synced: true,
                         word_synced,
+                        tr_status: String::new(),
                         line_count: count,
                         lrc,
                     })
@@ -503,6 +881,7 @@ impl LyricsManager {
                         source: "Better Lyrics (Unison)".to_string(),
                         synced: false,
                         word_synced: false,
+                        tr_status: String::new(),
                         line_count: count,
                         lrc,
                     })
@@ -618,6 +997,7 @@ impl LyricsManager {
                                             source: "LRCLib".to_string(),
                                             synced: false,
                                             word_synced: false,
+                                            tr_status: String::new(),
                                             line_count: count,
                                             lrc,
                                         });
@@ -641,6 +1021,7 @@ impl LyricsManager {
                                     source: "LRCLib (Word-Sync)".to_string(),
                                     synced: true,
                                     word_synced: true,
+                                    tr_status: String::new(),
                                     line_count: count,
                                     lrc,
                                 });
@@ -668,6 +1049,7 @@ impl LyricsManager {
                                         },
                                         synced: true,
                                         word_synced,
+                                        tr_status: String::new(),
                                         line_count: count,
                                         lrc,
                                     });
@@ -712,6 +1094,7 @@ fn lrclib_entry_to_fetched(
                         source: "LRCLib (Word-Sync)".to_string(),
                         synced: true,
                         word_synced: true,
+                        tr_status: String::new(),
                         line_count: count,
                         lrc,
                     });
@@ -731,6 +1114,7 @@ fn lrclib_entry_to_fetched(
                     },
                     synced: true,
                     word_synced,
+                    tr_status: String::new(),
                     line_count: count,
                     lrc,
                 });
@@ -742,6 +1126,7 @@ fn lrclib_entry_to_fetched(
             source: "LRCLib".to_string(),
             synced: true,
             word_synced: false,
+            tr_status: String::new(),
             line_count: 1,
             lrc: "[00:00.00]♪ Instrumental ♪\n".to_string(),
         });
@@ -755,6 +1140,7 @@ fn lrclib_entry_to_fetched(
                         source: "LRCLib".to_string(),
                         synced: false,
                         word_synced: false,
+                        tr_status: String::new(),
                         line_count: count,
                         lrc,
                     });
@@ -1302,6 +1688,115 @@ pub fn parse_lrclib_lyricsfile(yaml: &str) -> (String, usize) {
     (out, count)
 }
 
+pub fn contains_japanese(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c as u32,
+            0x3040..=0x309F | // Hiragana
+            0x30A0..=0x30FF | // Katakana
+            0xFF65..=0xFF9F | // Halfwidth Katakana
+            0x3400..=0x4DBF | // CJK Unified Ideographs Extension A
+            0x4E00..=0x9FFF   // CJK Unified Ideographs
+        )
+    })
+}
+
+pub fn strip_word_tags(body: &str) -> String {
+    static RE_WORD_TS: OnceLock<Regex> = OnceLock::new();
+    let re = RE_WORD_TS
+        .get_or_init(|| Regex::new(r"<\d+:\d+(?:\.\d+)?>").expect("valid regex"));
+    re.replace_all(body, "").trim().to_string()
+}
+
+fn extract_lrc_plain_text(raw_line: &str) -> Option<String> {
+    static RE_LEADING_TS: OnceLock<Regex> = OnceLock::new();
+    let re_ts = RE_LEADING_TS
+        .get_or_init(|| Regex::new(r"^(?:\[\d+:\d+(?:\.\d+)?\]\s*)+").expect("valid regex"));
+    let line = raw_line.trim_end_matches('\r');
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    let m = re_ts.find(line)?;
+    let plain = strip_word_tags(&line[m.end()..]);
+    if plain.is_empty() {
+        None
+    } else {
+        Some(plain)
+    }
+}
+
+fn extract_lrc_timestamp(raw_line: &str) -> Option<f64> {
+    static RE_TS: OnceLock<Regex> = OnceLock::new();
+    let re = RE_TS.get_or_init(|| Regex::new(r"^\[(\d+):(\d+(?:\.\d+)?)\]").expect("valid regex"));
+    let caps = re.captures(raw_line.trim_end_matches('\r'))?;
+    let mins: f64 = caps.get(1)?.as_str().parse().ok()?;
+    let secs: f64 = caps.get(2)?.as_str().parse().ok()?;
+    Some(mins * 60.0 + secs)
+}
+
+pub fn apply_romaji_map_to_lrc(lrc: &str, romaji_map: &HashMap<String, String>) -> String {
+    let mut out = String::with_capacity(lrc.len() + lrc.len() / 2);
+    for raw_line in lrc.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        out.push_str(line);
+        out.push('\n');
+        if let Some(plain) = extract_lrc_plain_text(line) {
+            if let Some(romaji) = romaji_map.get(&plain) {
+                let r = romaji.trim();
+                if !r.is_empty() {
+                    out.push_str("# romaji: ");
+                    out.push_str(r);
+                    out.push('\n');
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn apply_translation_map_to_lrc(lrc: &str, tr_map: &HashMap<String, String>) -> String {
+    fn emit_tr(out: &mut String, pending: &mut Option<String>, tr_map: &HashMap<String, String>) {
+        if let Some(plain) = pending.take() {
+            if let Some(tr) = tr_map.get(&plain) {
+                let t = tr.trim();
+                if !t.is_empty() && !t.eq_ignore_ascii_case(plain.trim()) {
+                    out.push_str("# tr: ");
+                    out.push_str(t);
+                    out.push('\n');
+                }
+            }
+        }
+    }
+
+    let mut out = String::with_capacity(lrc.len() + lrc.len() / 2);
+    let mut pending_plain: Option<String> = None;
+
+    for raw_line in lrc.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.starts_with("# tr: ") {
+            continue;
+        }
+        if line.starts_with("# romaji: ") {
+            out.push_str(line);
+            out.push('\n');
+            emit_tr(&mut out, &mut pending_plain, tr_map);
+            continue;
+        }
+        if let Some(plain) = extract_lrc_plain_text(line) {
+            emit_tr(&mut out, &mut pending_plain, tr_map);
+            out.push_str(line);
+            out.push('\n');
+            pending_plain = Some(plain);
+            continue;
+        }
+        emit_tr(&mut out, &mut pending_plain, tr_map);
+        out.push_str(line);
+        out.push('\n');
+    }
+    emit_tr(&mut out, &mut pending_plain, tr_map);
+    out
+}
+
 pub fn normalize_lrc(raw: &str) -> (String, usize, bool) {
     static RE_TS: OnceLock<Regex> = OnceLock::new();
     static RE_WORD_TS: OnceLock<Regex> = OnceLock::new();
@@ -1555,5 +2050,73 @@ lines:
             lrc,
             "[00:01.00]<00:01.00>夜<00:01.50>に<00:02.00>駆<00:02.50>ける<00:03.50>\n"
         );
+    }
+
+    #[test]
+    fn contains_japanese_detects_kana_kanji_and_ignores_latin() {
+        assert!(contains_japanese("悲しみがとまらない"));
+        assert!(contains_japanese("カメラ"));
+        assert!(contains_japanese("都会はきらめく passion fruit"));
+        assert!(contains_japanese("ｶﾀｶﾅ"));
+        assert!(!contains_japanese("I Can't Stop The Loneliness"));
+        assert!(!contains_japanese("Canción en español"));
+        assert!(!contains_japanese(""));
+    }
+
+    #[test]
+    fn apply_romaji_map_inserts_comment_after_japanese_and_enhanced_lrc_lines() {
+        let lrc = "\
+[00:05.00]I Can't Stop The Loneliness
+[00:10.50]<00:10.50>悲しみが<00:11.80>とまらない<00:13.20>
+[00:15.00]都会はきらめく passion fruit
+";
+        let mut map = HashMap::new();
+        map.insert("悲しみがとまらない".to_string(), "kanashimi ga tomaranai".to_string());
+        map.insert("都会はきらめく passion fruit".to_string(), "tokai wa kirameku passion fruit".to_string());
+
+        let out = apply_romaji_map_to_lrc(lrc, &map);
+        assert_eq!(
+            out,
+            "\
+[00:05.00]I Can't Stop The Loneliness
+[00:10.50]<00:10.50>悲しみが<00:11.80>とまらない<00:13.20>
+# romaji: kanashimi ga tomaranai
+[00:15.00]都会はきらめく passion fruit
+# romaji: tokai wa kirameku passion fruit
+"
+        );
+    }
+
+    #[test]
+    fn apply_translation_map_inserts_tr_after_romaji_and_is_idempotent() {
+        let lrc = "\
+[00:05.00]I Can't Stop The Loneliness
+[00:10.50]<00:10.50>悲しみが<00:11.80>とまらない<00:13.20>
+# romaji: kanashimi ga tomaranai
+[00:15.00]Same Line
+";
+        let mut tr = HashMap::new();
+        tr.insert(
+            "I Can't Stop The Loneliness".to_string(),
+            "No puedo detener la soledad".to_string(),
+        );
+        tr.insert(
+            "悲しみがとまらない".to_string(),
+            "La tristeza no se detiene".to_string(),
+        );
+        tr.insert("Same Line".to_string(), "same line".to_string());
+
+        let expected = "\
+[00:05.00]I Can't Stop The Loneliness
+# tr: No puedo detener la soledad
+[00:10.50]<00:10.50>悲しみが<00:11.80>とまらない<00:13.20>
+# romaji: kanashimi ga tomaranai
+# tr: La tristeza no se detiene
+[00:15.00]Same Line
+";
+        let pass1 = apply_translation_map_to_lrc(lrc, &tr);
+        assert_eq!(pass1, expected);
+        let pass2 = apply_translation_map_to_lrc(&pass1, &tr);
+        assert_eq!(pass2, expected);
     }
 }

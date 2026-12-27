@@ -63,6 +63,26 @@ pub async fn start_playback_unsafe(
     track: i32,
     seek_time: f64,
 ) {
+    let _ = start_playback_inner(state_ref, bluetooth, lyrics, track, seek_time, false).await;
+}
+
+pub async fn start_playback_with_rip(
+    state_ref: Arc<RwLock<PlayerState>>,
+    bluetooth: Option<Arc<BluetoothController>>,
+    lyrics: Option<Arc<LyricsManager>>,
+    track: i32,
+) -> Result<(), String> {
+    start_playback_inner(state_ref, bluetooth, lyrics, track, 0.0, true).await
+}
+
+async fn start_playback_inner(
+    state_ref: Arc<RwLock<PlayerState>>,
+    bluetooth: Option<Arc<BluetoothController>>,
+    lyrics: Option<Arc<LyricsManager>>,
+    track: i32,
+    seek_time: f64,
+    enable_rip: bool,
+) -> Result<(), String> {
     // Ensure mutually exclusive audio modes (Bluetooth, PC Audio) are cleanly stopped
     let mut stopped_external = false;
 
@@ -97,7 +117,7 @@ pub async fn start_playback_unsafe(
             s.error_message =
                 "DAC SMSL SU-1 no disponible (comprueba entrada USB en el DAC)".to_string();
             tracing::warn!("Intento de reproducción con DAC SMSL SU-1 desconectado.");
-            return;
+            return Err(s.error_message.clone());
         }
 
         (session, s.tracks.is_empty(), detected)
@@ -112,7 +132,7 @@ pub async fn start_playback_unsafe(
                 {
                     let mut s = state_ref.write().await;
                     if s.session_id != session {
-                        return;
+                        return Err("Inicio de reproducción cancelado".to_string());
                     }
                     s.tracks = loaded_tracks;
                     if s.album_title.is_empty() {
@@ -140,7 +160,7 @@ pub async fn start_playback_unsafe(
     let (dev, start_lba, total_sectors, buf_ms) = {
         let mut s = state_ref.write().await;
         if s.session_id != session {
-            return;
+            return Err("Inicio de reproducción cancelado".to_string());
         }
 
         s.bytes_played = (seek_time * 176400.0) as u64;
@@ -160,7 +180,7 @@ pub async fn start_playback_unsafe(
         (dev, s_lba, t_sec, s.buffer_ms)
     };
 
-    // 1. Native C CDDA Audio Engine (Bit-Perfect, RAM ring buffer 8MB)
+    // 1. Native C CDDA Audio Engine (Bit-Perfect, RAM ring buffer ~17.6 MB)
     let dev_for_c = dev.clone();
     let alsa_for_c = resolve_alsa_device(&dac_name, None);
     let (ret, c_err_msg) = tokio::task::spawn_blocking(move || {
@@ -170,7 +190,11 @@ pub async fn start_playback_unsafe(
 
         let ret = unsafe {
             cdda_ffi::cdda_set_device(c_dev.as_ptr());
-            cdda_ffi::cdda_play(track, seek_time, c_alsa.as_ptr())
+            if enable_rip {
+                cdda_ffi::cdda_play_and_rip(track, seek_time, c_alsa.as_ptr())
+            } else {
+                cdda_ffi::cdda_play(track, seek_time, c_alsa.as_ptr())
+            }
         };
 
         let err_msg = if ret != 0 && ret != -2 && ret != -3 {
@@ -191,7 +215,7 @@ pub async fn start_playback_unsafe(
     {
         let s = state_ref.read().await;
         if s.session_id != session {
-            return;
+            return Err("Inicio de reproducción cancelado".to_string());
         }
     }
 
@@ -211,13 +235,17 @@ pub async fn start_playback_unsafe(
         tokio::spawn(async move {
             monitor_playback_native(sr, ly, track, session).await;
         });
-        return;
+        return Ok(());
     } else if ret == -2 {
         {
             let mut s = state_ref.write().await;
+            s.cancel_active_rip("Disco expulsado");
             s.tracks.clear();
             s.album_title.clear();
             s.album_artist.clear();
+            s.album_year.clear();
+            s.album_genre.clear();
+            s.rip_cover_id.clear();
             s.cover_url.clear();
             s.state = "no_disc".to_string();
             s.error_message.clear();
@@ -226,7 +254,7 @@ pub async fn start_playback_unsafe(
             ly.clear().await;
         }
         tracing::info!("No hay disco insertado en el lector (cdda_play=-2).");
-        return;
+        return Err("No hay disco insertado en el lector".to_string());
     } else if ret == -3 {
         let mut s = state_ref.write().await;
         s.state = "idle".to_string();
@@ -237,7 +265,17 @@ pub async fn start_playback_unsafe(
             "DAC SMSL SU-1 no disponible (modo consola)".to_string()
         };
         tracing::warn!("DAC SMSL SU-1 no disponible en ALSA: {}", s.error_message);
-        return;
+        return Err(s.error_message.clone());
+    }
+
+    if enable_rip {
+        let msg = if !c_err_msg.is_empty() {
+            c_err_msg
+        } else {
+            format!("Motor nativo CDDA devolvió código {}", ret)
+        };
+        tracing::error!("No se puede iniciar ripeo bit-perfect sin motor nativo: {}", msg);
+        return Err(msg);
     }
 
     // 2. Fallback pipe: cd-read -> aplay
@@ -302,7 +340,7 @@ pub async fn start_playback_unsafe(
                             if s.session_id != session {
                                 drop(s);
                                 kill_children_blocking(vec![child_read, child_play]).await;
-                                return;
+                                return Err("Inicio de reproducción cancelado".to_string());
                             }
                             s.fallback_p_play = Some(child_play);
                             s.fallback_p_read = Some(child_read);
@@ -329,6 +367,7 @@ pub async fn start_playback_unsafe(
                             )
                             .await;
                         });
+                        Ok(())
                     }
                     Err(e) => {
                         kill_children_blocking(vec![child_play]).await;
@@ -336,10 +375,12 @@ pub async fn start_playback_unsafe(
                         s.state = "error".to_string();
                         s.error_message = format!("Error iniciando cd-read: {}", e);
                         tracing::error!("Error iniciando cd-read: {}", e);
+                        Err(s.error_message.clone())
                     }
                 }
             } else {
                 kill_children_blocking(vec![child_play]).await;
+                Err("No se pudo abrir stdin de aplay".to_string())
             }
         }
         Err(e) => {
@@ -347,6 +388,7 @@ pub async fn start_playback_unsafe(
             s.state = "error".to_string();
             s.error_message = format!("Error iniciando aplay: {}", e);
             tracing::error!("Error iniciando aplay: {}", e);
+            Err(s.error_message.clone())
         }
     }
 }
@@ -551,9 +593,13 @@ pub async fn monitor_playback_native(
                 ly.clear().await;
             }
             let mut s = state_ref.write().await;
+            s.cancel_active_rip("Disco expulsado");
             s.tracks.clear();
             s.album_title.clear();
             s.album_artist.clear();
+            s.album_year.clear();
+            s.album_genre.clear();
+            s.rip_cover_id.clear();
             s.cover_url.clear();
             s.current_track = 1;
             s.state = "no_disc".to_string();

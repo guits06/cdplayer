@@ -436,9 +436,13 @@ pub fn spawn_cd_insertion_monitor(
                         && s.state != "bluetooth"
                         && (last_disc_present || s.state != "no_disc")
                     {
+                        s.cancel_active_rip("Disco expulsado");
                         s.tracks.clear();
                         s.album_title.clear();
                         s.album_artist.clear();
+                        s.album_year.clear();
+                        s.album_genre.clear();
+                        s.rip_cover_id.clear();
                         s.cover_url.clear();
                         s.state = "no_disc".to_string();
                         should_clear_lyrics = true;
@@ -478,12 +482,16 @@ pub fn spawn_cd_insertion_monitor(
 
                     {
                         let mut s = state_ref.write().await;
+                        s.cancel_active_rip("Cambio de disco");
                         s.tracks = tracks;
                         s.current_track = first_track_num;
                         s.error_message.clear();
                         s.state = "starting".to_string();
                         s.album_title = title;
                         s.album_artist = artist;
+                        s.album_year.clear();
+                        s.album_genre.clear();
+                        s.rip_cover_id.clear();
                         s.cover_url.clear();
                         s.toc_offsets = raw_offsets;
                         s.toc_leadout = leadout;

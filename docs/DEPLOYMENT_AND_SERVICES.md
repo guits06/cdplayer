@@ -7,7 +7,7 @@ Host de producción: `root@192.168.0.212` (Raspberry Pi 3 Model B Rev 1.2, Debia
 | Ruta | Propósito | Protegido |
 | --- | --- | --- |
 | `/home/guille/cdplayer/` | Fuentes y binario `target/release/cdplayer` | `target/`, `.git/`, `main.log` |
-| `/home/guille/panel/` | Fuentes y binario `cdpanel` (`SDL2` KMS/DRM) | **`config.json`** |
+| `/home/guille/panel/` | Fuentes (`fonts/Archivo_*.ttf`) y binario `cdpanel` (`SDL2` KMS/DRM) | **`config.json`** |
 | `/opt/bluealsa-5/` | BlueALSA `v5.0.0` (FDK-AAC + SBC, patches en `scripts/`) | Symlink `var/lib/bluealsa -> /var/lib/bluealsa` |
 | `/etc/asound.conf` | Softvol `stream_vol` y `bt_vol` -> `plughw:AUDIO` (`resolution 193`, `0.00 dB`) | No borrar |
 | `/etc/udev/rules.d/59-cdplayer-no-blkid.rules` | Evita que `blkid` golpee Enhanced CDs | No borrar |
@@ -56,7 +56,7 @@ Copia `/lib/aarch64-linux-gnu`, `/usr/lib/aarch64-linux-gnu`, `/usr/lib/gcc/aarc
 ./scripts/deploy-rpi.sh --skip-build # despliega binarios ya compilados
 ```
 
-Solo sube los binarios reducidos (`cdplayer.new`, `cdpanel.new`), activos web estáticos (`index.html`, `app.js`, `style.css`, `visualizer.html`) y `docs/`. Realiza parada, sustitución atómica y arranque de `cdplayer.service` y `cdpanel.service` sin tocar `main.log`, `.git/` ni `/home/guille/panel/config.json`.
+Solo sube los binarios reducidos (`cdplayer.new`, `cdpanel.new`), las fuentes de `touch-panel/fonts/` (`/home/guille/panel/fonts/`), activos web estáticos (`index.html`, `app.js`, `style.css`, `visualizer.html`, `rip.html`) y `docs/`. Realiza parada, sustitución atómica y arranque de `cdplayer.service` y `cdpanel.service` sin tocar `main.log`, `.git/` ni `/home/guille/panel/config.json`.
 
 ## Smoke Tests Post-Despliegue
 

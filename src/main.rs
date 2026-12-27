@@ -7,6 +7,7 @@ mod musicbrainz;
 mod pc_audio;
 mod pc_audio_ffi;
 mod playback;
+mod ripper;
 mod server;
 mod state;
 

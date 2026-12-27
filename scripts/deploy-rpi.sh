@@ -29,12 +29,15 @@ echo "[deploy-rpi] Subiendo binarios precompilados (CERO compilación en la Pi).
 scp "$CDPLAYER_BIN" "${PI_HOST}:/home/guille/cdplayer/target/release/cdplayer.new"
 scp "$PANEL_BIN" "${PI_HOST}:/home/guille/panel/cdpanel.new"
 
-echo "[deploy-rpi] Sincronizando activos web estáticos y docs/..."
+echo "[deploy-rpi] Sincronizando activos web estáticos, fuentes y docs/..."
+ssh "$PI_HOST" "mkdir -p /home/guille/panel/fonts"
+rsync -av "${REPO}/touch-panel/fonts/" "${PI_HOST}:/home/guille/panel/fonts/"
 rsync -av --checksum \
   --include='index.html' \
   --include='app.js' \
   --include='style.css' \
   --include='visualizer.html' \
+  --include='rip.html' \
   --exclude='*' \
   "${REPO}/" "${PI_HOST}:/home/guille/cdplayer/"
 rsync -av "${REPO}/docs/" "${PI_HOST}:/home/guille/cdplayer/docs/"

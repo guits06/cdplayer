@@ -1,4 +1,6 @@
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -45,6 +47,9 @@ pub struct RipStatus {
     pub accuraterip_label: String,
     pub track_states: Vec<String>,
     pub rip_error: String,
+    pub editor_url: String,
+    pub album_year: String,
+    pub album_genre: String,
 }
 
 impl Default for RipStatus {
@@ -74,6 +79,9 @@ impl Default for RipStatus {
             accuraterip_label: String::new(),
             track_states: Vec::new(),
             rip_error: String::new(),
+            editor_url: String::new(),
+            album_year: String::new(),
+            album_genre: String::new(),
         }
     }
 }
@@ -332,6 +340,10 @@ pub struct PlayerState {
     pub mute_r: bool,
 
     // Rip status (additive nested object in /api/status)
+    pub album_year: String,
+    pub album_genre: String,
+    pub rip_cover_id: String,
+    pub rip_cancel: Option<Arc<AtomicBool>>,
     pub rip: RipStatus,
 
     // Subprocess handles (if any)
@@ -387,10 +399,28 @@ impl PlayerState {
             mute_l: false,
             mute_r: false,
 
+            album_year: String::new(),
+            album_genre: String::new(),
+            rip_cover_id: String::new(),
+            rip_cancel: None,
             rip: RipStatus::default(),
 
             fallback_p_read: None,
             fallback_p_play: None,
+        }
+    }
+
+    pub fn cancel_active_rip(&mut self, reason: &str) {
+        if let Some(flag) = self.rip_cancel.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        unsafe {
+            crate::cdda_ffi::cdda_rip_stop();
+        }
+        if self.rip.active {
+            self.rip.active = false;
+            self.rip.rip_status = "cancelled".to_string();
+            self.rip.rip_stage = reason.to_string();
         }
     }
 
@@ -463,7 +493,15 @@ impl PlayerState {
             mute_l: self.mute_l,
             mute_r: self.mute_r,
             bit_perfect,
-            rip: self.rip.clone(),
+            rip: {
+                let mut rip = self.rip.clone();
+                rip.album_year = self.album_year.clone();
+                rip.album_genre = self.album_genre.clone();
+                if rip.editor_url.is_empty() {
+                    rip.editor_url = "http://192.168.0.212:8000/rip.html".to_string();
+                }
+                rip
+            },
         }
     }
 }

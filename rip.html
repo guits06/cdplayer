@@ -1,0 +1,684 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Editor de Ripeo FLAC — CD Player</title>
+  <style>
+    :root {
+      --paper: #EEF0EB;
+      --card: #FFFFFF;
+      --ink: #16181D;
+      --muted: #5C626C;
+      --line: #C8CCC4;
+      --accent: #FF6B4A;
+      --accent-dark: #D94E30;
+      --ok: #179A6D;
+      --err: #D93838;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--paper);
+      color: var(--ink);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      line-height: 1.4;
+    }
+    header {
+      background: var(--ink);
+      color: #fff;
+      padding: 16px 20px;
+      border-bottom: 4px solid var(--accent);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    header h1 {
+      margin: 0;
+      font-size: 1.2rem;
+      letter-spacing: -0.02em;
+    }
+    header a {
+      color: #EEF0EB;
+      text-decoration: none;
+      font-size: 0.9rem;
+      border: 1px solid #444B56;
+      padding: 6px 12px;
+    }
+    main {
+      max-width: 920px;
+      margin: 0 auto;
+      padding: 16px;
+      display: grid;
+      gap: 16px;
+    }
+    .panel {
+      background: var(--card);
+      border: 1px solid var(--line);
+      padding: 16px;
+    }
+    .panel h2 {
+      margin: 0 0 12px;
+      font-size: 0.95rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      border-bottom: 1px solid var(--line);
+      padding-bottom: 8px;
+    }
+    .grid-top {
+      display: grid;
+      grid-template-columns: 200px 1fr;
+      gap: 16px;
+      align-items: start;
+    }
+    @media (max-width: 640px) {
+      .grid-top { grid-template-columns: 1fr; }
+    }
+    .cover-box {
+      width: 100%;
+      max-width: 200px;
+      aspect-ratio: 1;
+      background: #232730;
+      border: 2px solid var(--ink);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: #B4BBC4;
+      font-size: 0.85rem;
+      text-align: center;
+      overflow: hidden;
+      margin-bottom: 10px;
+    }
+    .cover-box img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .fields {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+    }
+    .fields .full { grid-column: 1 / -1; }
+    @media (max-width: 520px) {
+      .fields { grid-template-columns: 1fr; }
+    }
+    label {
+      display: block;
+      font-size: 0.78rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+    input[type="text"], input[type="url"], input[type="search"] {
+      width: 100%;
+      padding: 10px 12px;
+      border: 1px solid var(--line);
+      background: #FAFBF9;
+      color: var(--ink);
+      font-size: 0.95rem;
+    }
+    input:focus {
+      outline: 2px solid var(--accent);
+      border-color: var(--accent);
+      background: #fff;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      border: 1px solid var(--ink);
+      background: var(--paper);
+      color: var(--ink);
+      padding: 10px 14px;
+      font-size: 0.9rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .btn:hover { background: #E0E3DC; }
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent-dark);
+      color: #fff;
+    }
+    .btn-primary:hover { background: var(--accent-dark); }
+    .btn-dark {
+      background: var(--ink);
+      color: #fff;
+    }
+    .btn-sm { padding: 6px 10px; font-size: 0.82rem; }
+    .row-actions {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    .search-bar {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+    .search-bar input { flex: 1; min-width: 180px; }
+    .results {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+      gap: 10px;
+    }
+    .result-card {
+      border: 1px solid var(--line);
+      background: #FAFBF9;
+      padding: 10px;
+      display: flex;
+      gap: 10px;
+      cursor: pointer;
+      text-align: left;
+      width: 100%;
+    }
+    .result-card:hover {
+      border-color: var(--accent);
+      background: #FFF6F3;
+    }
+    .result-card img {
+      width: 56px;
+      height: 56px;
+      object-fit: cover;
+      background: #232730;
+      flex-shrink: 0;
+    }
+    .result-meta {
+      min-width: 0;
+      font-size: 0.82rem;
+    }
+    .result-meta strong {
+      display: block;
+      font-size: 0.9rem;
+      color: var(--ink);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .badge {
+      display: inline-block;
+      background: var(--ink);
+      color: #fff;
+      font-size: 0.7rem;
+      padding: 1px 6px;
+      text-transform: uppercase;
+      margin-top: 3px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+    }
+    th, td {
+      border-bottom: 1px solid var(--line);
+      padding: 8px 6px;
+      text-align: left;
+      vertical-align: middle;
+    }
+    th {
+      font-size: 0.75rem;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+    .dest-preview {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.82rem;
+      background: var(--ink);
+      color: #DDF7EE;
+      padding: 10px 12px;
+      word-break: break-all;
+      margin-top: 12px;
+    }
+    .status-msg {
+      padding: 10px 12px;
+      font-size: 0.9rem;
+      font-weight: 600;
+      display: none;
+    }
+    .status-msg.show { display: block; }
+    .status-msg.ok { background: #E3F7EF; border-left: 4px solid var(--ok); color: #0E6144; }
+    .status-msg.err { background: #FDEAEA; border-left: 4px solid var(--err); color: #8B1E1E; }
+    .progress-wrap {
+      display: none;
+      margin-top: 10px;
+    }
+    .progress-wrap.show { display: block; }
+    .bar-bg {
+      height: 16px;
+      background: #D8DCD4;
+      width: 100%;
+      margin: 8px 0;
+    }
+    .bar-fill {
+      height: 100%;
+      background: var(--accent);
+      width: 0%;
+      transition: width 0.25s ease;
+    }
+    .footer-bar {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Editor de Ripeo FLAC Bit-Perfect</h1>
+    <a href="/">Volver al reproductor</a>
+  </header>
+
+  <main>
+    <div id="msg" class="status-msg"></div>
+
+    <section id="progressPanel" class="panel progress-wrap">
+      <h2>Progreso del ripeo</h2>
+      <div id="ripSummary"><strong>Preparando...</strong></div>
+      <div class="bar-bg"><div id="ripBar" class="bar-fill"></div></div>
+      <div id="ripStage" style="font-size:0.85rem;color:var(--muted);"></div>
+      <div class="row-actions" style="margin-top:10px;">
+        <button id="cancelRipBtn" class="btn btn-sm">Cancelar ripeo</button>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>1. Búsqueda automática (Deezer / iTunes / MusicBrainz)</h2>
+      <div class="search-bar">
+        <input id="searchQuery" type="search" placeholder="Artista y álbum (ej. Anri Timely)">
+        <button id="searchBtn" class="btn btn-dark">Buscar</button>
+        <button id="searchTocBtn" class="btn">Buscar por TOC del CD</button>
+      </div>
+      <div id="searchResults" class="results"></div>
+    </section>
+
+    <section class="panel">
+      <h2>2. Carátula y metadatos del álbum</h2>
+      <div class="grid-top">
+        <div>
+          <div id="coverBox" class="cover-box">Sin portada</div>
+          <input id="coverFile" type="file" accept="image/jpeg,image/png,image/webp" style="display:none">
+          <div class="row-actions">
+            <button id="uploadCoverBtn" class="btn btn-sm" style="width:100%;">Subir JPG / PNG / WebP</button>
+          </div>
+          <div style="margin-top:8px;">
+            <label for="coverUrl">o URL de portada</label>
+            <input id="coverUrl" type="url" placeholder="https://...">
+          </div>
+        </div>
+        <div class="fields">
+          <div class="full">
+            <label for="albumTitle">Álbum</label>
+            <input id="albumTitle" type="text" placeholder="Nombre del álbum">
+          </div>
+          <div class="full">
+            <label for="albumArtist">Artista</label>
+            <input id="albumArtist" type="text" placeholder="Artista del álbum">
+          </div>
+          <div>
+            <label for="albumYear">Año</label>
+            <input id="albumYear" type="text" placeholder="1983">
+          </div>
+          <div>
+            <label for="albumGenre">Género</label>
+            <input id="albumGenre" type="text" placeholder="City Pop">
+          </div>
+          <div class="full">
+            <label>Carpeta destino en NFS</label>
+            <div id="destPreview" class="dest-preview">/srv/data500gb/CDRIP/Artista/Álbum/01.Canción.flac</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>3. Canciones del disco</h2>
+      <table>
+        <thead>
+          <tr>
+            <th style="width:48px;">#</th>
+            <th>Título</th>
+            <th style="width:28%;">Artista (opcional)</th>
+            <th style="width:68px;">Dur.</th>
+          </tr>
+        </thead>
+        <tbody id="tracksBody">
+          <tr><td colspan="4" style="color:var(--muted);">Cargando pistas del CD...</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <div class="footer-bar">
+      <button id="saveBtn" class="btn">Guardar metadatos</button>
+      <button id="startBtn" class="btn btn-primary">Guardar y empezar ripeo FLAC</button>
+    </div>
+  </main>
+
+  <script>
+    const state = {
+      coverId: "",
+      coverUrl: "",
+      tracks: []
+    };
+
+    const $ = id => document.getElementById(id);
+
+    function showMsg(text, ok = true) {
+      const el = $("msg");
+      el.textContent = text;
+      el.className = "status-msg show " + (ok ? "ok" : "err");
+    }
+
+    function fmtDur(sec) {
+      const s = Math.max(0, Math.round(sec || 0));
+      return String(Math.floor(s / 60)).padStart(2, "0") + ":" + String(s % 60).padStart(2, "0");
+    }
+
+    function sanitize(raw, fb) {
+      const s = (raw || "").replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").replace(/\.\./g, "_").replace(/^[.\s]+|[.\s]+$/g, "");
+      return s || fb;
+    }
+
+    function updateDestPreview() {
+      const art = sanitize($("albumArtist").value, "Artista Desconocido");
+      const alb = sanitize($("albumTitle").value, "Album Desconocido");
+      const first = state.tracks[0];
+      const num = first ? String(first.track).padStart(2, "0") : "01";
+      const title = sanitize(first ? first.title : "Canción", "Pista 1");
+      $("destPreview").textContent = `/srv/data500gb/CDRIP/${art}/${alb}/${num}.${title}.flac`;
+    }
+
+    function setCoverPreview(url) {
+      const box = $("coverBox");
+      box.innerHTML = "";
+      if (!url) {
+        box.textContent = "Sin portada";
+        return;
+      }
+      const img = document.createElement("img");
+      img.alt = "Portada";
+      img.src = url.startsWith("/") ? url : `/api/rip/cover_proxy?url=${encodeURIComponent(url)}&size=500`;
+      img.onerror = () => { box.textContent = "No se pudo cargar"; };
+      box.appendChild(img);
+    }
+
+    function renderTracks() {
+      const tbody = $("tracksBody");
+      tbody.innerHTML = "";
+      if (!state.tracks.length) {
+        tbody.innerHTML = '<tr><td colspan="4" style="color:var(--muted);">No hay ningún CD de audio detectado en la bandeja.</td></tr>';
+        updateDestPreview();
+        return;
+      }
+      for (const tr of state.tracks) {
+        const row = document.createElement("tr");
+
+        const tdNum = document.createElement("td");
+        tdNum.textContent = String(tr.track).padStart(2, "0");
+        row.appendChild(tdNum);
+
+        const tdTitle = document.createElement("td");
+        const inTitle = document.createElement("input");
+        inTitle.type = "text";
+        inTitle.value = tr.title || "";
+        inTitle.addEventListener("input", () => {
+          tr.title = inTitle.value;
+          if (tr.track === state.tracks[0].track) updateDestPreview();
+        });
+        tdTitle.appendChild(inTitle);
+        row.appendChild(tdTitle);
+
+        const tdArt = document.createElement("td");
+        const inArt = document.createElement("input");
+        inArt.type = "text";
+        inArt.value = tr.artist || "";
+        inArt.placeholder = "Igual al álbum";
+        inArt.addEventListener("input", () => { tr.artist = inArt.value; });
+        tdArt.appendChild(inArt);
+        row.appendChild(tdArt);
+
+        const tdDur = document.createElement("td");
+        tdDur.textContent = fmtDur(tr.duration);
+        row.appendChild(tdDur);
+
+        tbody.appendChild(row);
+      }
+      updateDestPreview();
+    }
+
+    function collectPayload() {
+      return {
+        album_title: $("albumTitle").value.trim(),
+        album_artist: $("albumArtist").value.trim(),
+        album_year: $("albumYear").value.trim(),
+        album_genre: $("albumGenre").value.trim(),
+        cover_id: state.coverId,
+        cover_url: $("coverUrl").value.trim() || state.coverUrl,
+        tracks: state.tracks.map(t => ({
+          track: t.track,
+          title: (t.title || "").trim(),
+          artist: (t.artist || "").trim()
+        }))
+      };
+    }
+
+    async function loadDraft() {
+      try {
+        const res = await fetch("/api/rip/draft");
+        const d = await res.json();
+        $("albumTitle").value = d.album_title || "";
+        $("albumArtist").value = d.album_artist || "";
+        $("albumYear").value = d.album_year || "";
+        $("albumGenre").value = d.album_genre || "";
+        state.coverId = d.cover_id || "";
+        state.coverUrl = d.cover_url || "";
+        $("coverUrl").value = state.coverUrl.startsWith("http") ? state.coverUrl : "";
+        setCoverPreview(state.coverUrl);
+        state.tracks = Array.isArray(d.tracks) ? d.tracks.map(t => ({ ...t })) : [];
+        if (!$("searchQuery").value && (d.album_artist || d.album_title)) {
+          $("searchQuery").value = `${d.album_artist || ""} ${d.album_title || ""}`.trim();
+        }
+        renderTracks();
+        updateRipProgress(d.rip);
+      } catch (e) {
+        showMsg("Error cargando datos del CD: " + e.message, false);
+      }
+    }
+
+    function renderSearchResults(items) {
+      const box = $("searchResults");
+      box.innerHTML = "";
+      if (!items.length) {
+        box.innerHTML = '<div style="color:var(--muted);font-size:0.9rem;">No se encontraron resultados.</div>';
+        return;
+      }
+      for (const item of items) {
+        const card = document.createElement("button");
+        card.type = "button";
+        card.className = "result-card";
+        const img = document.createElement("img");
+        img.src = item.cover_url ? `/api/rip/cover_proxy?url=${encodeURIComponent(item.cover_url)}&size=250` : "";
+        img.alt = "";
+        card.appendChild(img);
+
+        const meta = document.createElement("div");
+        meta.className = "result-meta";
+        const title = document.createElement("strong");
+        title.textContent = item.album || "Sin título";
+        meta.appendChild(title);
+        const sub = document.createElement("div");
+        sub.textContent = `${item.artist || ""} · ${item.year || "?"} · ${item.track_count || (item.tracks || []).length} pistas`;
+        meta.appendChild(sub);
+        const badge = document.createElement("span");
+        badge.className = "badge";
+        badge.textContent = item.source || "api";
+        meta.appendChild(badge);
+        card.appendChild(meta);
+
+        card.addEventListener("click", () => applyCandidate(item));
+        box.appendChild(card);
+      }
+    }
+
+    function applyCandidate(item) {
+      $("albumTitle").value = item.album || "";
+      $("albumArtist").value = item.artist || "";
+      if (item.year) $("albumYear").value = item.year;
+      if (item.genre) $("albumGenre").value = item.genre;
+      if (item.cover_url) {
+        state.coverId = "";
+        state.coverUrl = item.cover_url;
+        $("coverUrl").value = item.cover_url;
+        setCoverPreview(item.cover_url);
+      }
+      if (Array.isArray(item.tracks) && item.tracks.length && state.tracks.length) {
+        const byNum = new Map(item.tracks.map(t => [Number(t.number), t]));
+        state.tracks.forEach((tr, idx) => {
+          const match = byNum.get(Number(tr.track)) || item.tracks[idx];
+          if (match) {
+            if (match.title) tr.title = match.title;
+            if (match.artist) tr.artist = match.artist;
+          }
+        });
+        renderTracks();
+      } else {
+        updateDestPreview();
+      }
+      showMsg(`Metadatos rellenados desde ${item.source || "API"}: ${item.album}`, true);
+    }
+
+    async function doSearch(useToc) {
+      const q = $("searchQuery").value.trim();
+      const params = new URLSearchParams();
+      if (useToc) params.set("toc", "current");
+      else if (q) params.set("q", q);
+      else {
+        showMsg("Escribe un álbum o artista para buscar.", false);
+        return;
+      }
+      $("searchResults").innerHTML = '<div style="color:var(--muted);font-size:0.9rem;">Buscando en cdplayer-api...</div>';
+      try {
+        const res = await fetch("/api/rip/search?" + params.toString());
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+        renderSearchResults(Array.isArray(data.results) ? data.results : []);
+      } catch (e) {
+        $("searchResults").innerHTML = "";
+        showMsg("Error en búsqueda API: " + e.message, false);
+      }
+    }
+
+    async function uploadCoverFile(file) {
+      if (!file) return;
+      showMsg("Subiendo y normalizando portada...", true);
+      try {
+        const res = await fetch("/api/rip/cover", {
+          method: "POST",
+          headers: { "Content-Type": file.type || "application/octet-stream" },
+          body: file
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+        state.coverId = data.cover_id;
+        state.coverUrl = data.cover_url;
+        $("coverUrl").value = "";
+        setCoverPreview(data.cover_url);
+        showMsg(`Portada normalizada y guardada en caché (${Math.round((data.bytes || 0) / 1024)} KB).`, true);
+      } catch (e) {
+        showMsg("Error subiendo portada: " + e.message, false);
+      }
+    }
+
+    function updateRipProgress(rip) {
+      const panel = $("progressPanel");
+      if (!rip || (!rip.active && rip.rip_status !== "done" && rip.rip_status !== "error")) {
+        panel.classList.remove("show");
+        return;
+      }
+      panel.classList.add("show");
+      const pct = Math.round(rip.disc_pct || 0);
+      $("ripBar").style.width = pct + "%";
+      $("ripBar").style.background = rip.rip_status === "done" ? "var(--ok)" : rip.rip_status === "error" ? "var(--err)" : "var(--accent)";
+      $("ripSummary").innerHTML = `<strong>${pct}%</strong> · ${rip.completed_tracks || 0}/${rip.total_tracks || 0} pistas · ${rip.rip_status}`;
+      $("ripStage").textContent = rip.rip_error || rip.rip_stage || "";
+      $("cancelRipBtn").style.display = rip.active ? "inline-flex" : "none";
+    }
+
+    $("uploadCoverBtn").addEventListener("click", () => $("coverFile").click());
+    $("coverFile").addEventListener("change", e => uploadCoverFile(e.target.files[0]));
+    $("coverUrl").addEventListener("change", () => {
+      const u = $("coverUrl").value.trim();
+      state.coverId = "";
+      state.coverUrl = u;
+      setCoverPreview(u);
+    });
+    $("albumTitle").addEventListener("input", updateDestPreview);
+    $("albumArtist").addEventListener("input", updateDestPreview);
+    $("searchBtn").addEventListener("click", () => doSearch(false));
+    $("searchTocBtn").addEventListener("click", () => doSearch(true));
+    $("searchQuery").addEventListener("keydown", e => { if (e.key === "Enter") doSearch(false); });
+
+    $("saveBtn").addEventListener("click", async () => {
+      try {
+        const res = await fetch("/api/rip/metadata", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(collectPayload())
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+        showMsg("Metadatos guardados en el reproductor.", true);
+      } catch (e) {
+        showMsg("Error guardando metadatos: " + e.message, false);
+      }
+    });
+
+    $("startBtn").addEventListener("click", async () => {
+      $("startBtn").disabled = true;
+      try {
+        const res = await fetch("/api/rip/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(collectPayload())
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+        showMsg("Ripeo FLAC bit-perfect iniciado desde la pista 1.", true);
+        updateRipProgress(data.rip);
+      } catch (e) {
+        showMsg("No se pudo iniciar el ripeo: " + e.message, false);
+      } finally {
+        $("startBtn").disabled = false;
+      }
+    });
+
+    $("cancelRipBtn").addEventListener("click", async () => {
+      const res = await fetch("/api/rip/cancel", { method: "POST" });
+      if (res.ok) {
+        const d = await res.json();
+        updateRipProgress(d.rip);
+      }
+    });
+
+    loadDraft();
+    setInterval(async () => {
+      try {
+        const res = await fetch("/api/status");
+        if (res.ok) {
+          const d = await res.json();
+          updateRipProgress(d.rip);
+        }
+      } catch (_) {}
+    }, 1500);
+  </script>
+</body>
+</html>

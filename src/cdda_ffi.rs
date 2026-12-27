@@ -81,10 +81,14 @@ extern "C" {
     pub fn cdda_init(device_path: *const c_char, speed_x: c_int) -> c_int;
     pub fn cdda_read_disc_info(out_info: *mut CDDiscInfoC) -> c_int;
     pub fn cdda_play(track: c_int, seek_sec: c_double, alsa_device: *const c_char) -> c_int;
+    pub fn cdda_play_and_rip(track: c_int, seek_sec: c_double, alsa_device: *const c_char) -> c_int;
     pub fn cdda_pause() -> c_int;
     pub fn cdda_resume() -> c_int;
     pub fn cdda_stop() -> c_int;
     pub fn cdda_get_status(out_status: *mut CDStatusC) -> c_int;
+    pub fn cdda_rip_read(out_buf: *mut u8, max_bytes: c_int, timeout_ms: c_int) -> c_int;
+    pub fn cdda_rip_get_error(out_msg: *mut c_char, max_len: c_int) -> c_int;
+    pub fn cdda_rip_stop();
     pub fn cdda_set_track_title(track: c_int, title: *const c_char) -> c_int;
     pub fn cdda_set_device(device_path: *const c_char) -> c_int;
     pub fn cdda_set_channel_volume(vol_l: c_int, vol_r: c_int) -> c_int;
