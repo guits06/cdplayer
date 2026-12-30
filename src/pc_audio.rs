@@ -1,8 +1,7 @@
-use crate::cdda_ffi;
 use crate::hardware::{refresh_usb_dac, sync_external_volume};
 use crate::lyrics::LyricsManager;
 use crate::pc_audio_ffi;
-use crate::playback::stop_playback_unsafe;
+use crate::playback::{audio_op_lock, stop_playback_inner};
 use crate::state::PlayerState;
 use std::ffi::CString;
 use std::sync::Arc;
@@ -29,6 +28,9 @@ fn busy_reason_locked(s: &PlayerState) -> Option<&'static str> {
     if s.bluetooth_active {
         return Some("No disponible: Bluetooth activo");
     }
+    if s.rip.active {
+        return Some("No disponible: ripeo en curso");
+    }
     if s.state == "playing" || s.state == "starting" {
         return Some("No disponible: CD reproduciendo");
     }
@@ -39,9 +41,7 @@ fn restore_after_pc_locked(s: &mut PlayerState) {
     s.pc_audio_active = false;
     s.pc_session_connected = false;
     s.pc_client_label.clear();
-    if let Some(saved) = s.saved_cd_artist.take() {
-        s.album_artist = saved;
-    }
+    s.pc_status_label.clear();
     if s.state == "pc_audio" {
         s.state = if s.tracks.is_empty() {
             "no_disc".to_string()
@@ -56,8 +56,8 @@ pub async fn start_pc_audio_receiver(
     state_ref: Arc<RwLock<PlayerState>>,
     lyrics: Arc<LyricsManager>,
 ) {
-    stop_playback_unsafe(state_ref.clone()).await;
-    lyrics.clear().await;
+    let op_guard = audio_op_lock().lock().await;
+    stop_playback_inner(state_ref.clone()).await;
 
     let (session_id, dac_id, vol_l, vol_r, mute_l, mute_r) = {
         let mut s = state_ref.write().await;
@@ -67,12 +67,9 @@ pub async fn start_pc_audio_receiver(
         s.pc_audio_active = true;
         s.pc_session_connected = false;
         s.pc_client_label.clear();
+        s.pc_status_label = "Receptor de audio nativo (puerto 3000)".to_string();
         s.state = "pc_audio".to_string();
         s.error_message.clear();
-        if s.saved_cd_artist.is_none() {
-            s.saved_cd_artist = Some(s.album_artist.clone());
-        }
-        s.album_artist = "Receptor de audio nativo (puerto 3000)".to_string();
         let detected = refresh_usb_dac(&mut s);
         (sid, detected, s.vol_l, s.vol_r, s.mute_l, s.mute_r)
     };
@@ -102,6 +99,9 @@ pub async fn start_pc_audio_receiver(
         }
         return;
     }
+
+    drop(op_guard);
+    lyrics.clear().await;
 
     tracing::info!(
         "PC Audio nativo iniciado en puerto UDP {} (DAC: {}, modo solicitado: {})",
@@ -143,6 +143,7 @@ pub async fn stop_pc_audio_receiver(
     state_ref: Arc<RwLock<PlayerState>>,
     set_manual_cooldown: bool,
 ) {
+    let _op = audio_op_lock().lock().await;
     {
         let mut s = state_ref.write().await;
         s.session_id += 1;
@@ -271,7 +272,27 @@ async fn handle_control_client(
                     }
                     let _capture_rate: u32 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(48000);
 
-                    // Atomically check availability and reserve PC session
+                    // Atomically check availability, stop any prior CD/fallback playback, and reserve PC session
+                    let op_guard = audio_op_lock().lock().await;
+                    let pre_check = {
+                        let s = state_ref.read().await;
+                        busy_reason_locked(&s)
+                    };
+                    if let Some(reason) = pre_check {
+                        drop(op_guard);
+                        let reply = format!("BUSY {}\n", reason);
+                        let _ = wr.write_all(reply.as_bytes()).await;
+                        tracing::info!(
+                            "PC Audio REQ_PORT rechazado para {} ({}): {}",
+                            client_name,
+                            peer,
+                            reason
+                        );
+                        continue;
+                    }
+
+                    stop_playback_inner(state_ref.clone()).await;
+
                     let reserved = {
                         let mut s = state_ref.write().await;
                         if let Some(reason) = busy_reason_locked(&s) {
@@ -282,10 +303,7 @@ async fn handle_control_client(
                             s.pc_session_connected = true;
                             s.pc_audio_active = true;
                             s.pc_client_label = client_name.clone();
-                            if s.saved_cd_artist.is_none() {
-                                s.saved_cd_artist = Some(s.album_artist.clone());
-                            }
-                            s.album_artist = format!("{} • midiendo enlace...", client_name);
+                            s.pc_status_label = format!("{} • midiendo enlace...", client_name);
                             s.state = "pc_audio".to_string();
                             s.error_message.clear();
                             let dac_id = refresh_usb_dac(&mut s);
@@ -296,6 +314,7 @@ async fn handle_control_client(
                     let (sid, dac_id, vl, vr, ml, mr) = match reserved {
                         Ok(tuple) => tuple,
                         Err(reason) => {
+                            drop(op_guard);
                             let reply = format!("BUSY {}\n", reason);
                             let _ = wr.write_all(reply.as_bytes()).await;
                             tracing::info!(
@@ -308,12 +327,10 @@ async fn handle_control_client(
                         }
                     };
 
-                    lyrics.clear().await;
                     sync_external_volume(vl, vr, ml, mr, &dac_id);
 
                     let dac_clone = dac_id.clone();
                     let bound_port = tokio::task::spawn_blocking(move || unsafe {
-                        cdda_ffi::cdda_stop();
                         let c_dac = CString::new(dac_clone).unwrap_or_else(|_| CString::new("AUDIO").unwrap());
                         pc_audio_ffi::pc_audio_start_session(c_dac.as_ptr(), 0)
                     })
@@ -327,9 +344,14 @@ async fn handle_control_client(
                         if s.session_id == sid {
                             restore_after_pc_locked(&mut s);
                         }
+                        drop(s);
+                        drop(op_guard);
                         let _ = wr.write_all(b"ERR\n").await;
                         break;
                     }
+
+                    drop(op_guard);
+                    lyrics.clear().await;
 
                     owned_session = Some(sid);
                     let reply = format!("PORT {}\n", bound_port);
@@ -354,7 +376,7 @@ async fn handle_control_client(
                         let rtt = parts.get(3).copied().unwrap_or("0");
                         let mut s = state_ref.write().await;
                         if s.session_id == sid && s.pc_session_connected {
-                            s.album_artist = format!("{} • {} • {}ms", client_name, codec_label, rtt);
+                            s.pc_status_label = format!("{} • {} • {}ms", client_name, codec_label, rtt);
                         }
                         tracing::info!(
                             "PC Audio stream activo [{}]: {} ({} kbps, RTT {} ms)",
@@ -422,6 +444,7 @@ async fn handle_control_client(
     }
 
     if let Some(sid) = owned_session {
+        let _op = audio_op_lock().lock().await;
         let should_stop = {
             let mut s = state_ref.write().await;
             if s.session_id == sid {
@@ -456,5 +479,13 @@ mod tests {
 
         s.bt_connected = true;
         assert_eq!(busy_reason_locked(&s), Some("No disponible: Bluetooth activo"));
+    }
+
+    #[test]
+    fn busy_reason_blocks_pc_audio_when_rip_active_even_if_paused() {
+        let mut s = PlayerState::new();
+        s.state = "paused".to_string();
+        s.rip.active = true;
+        assert_eq!(busy_reason_locked(&s), Some("No disponible: ripeo en curso"));
     }
 }

@@ -1,0 +1,480 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Editor de traducción — CD Player</title>
+  <style>
+    :root {
+      --paper: #EEF0EB;
+      --card: #FFFFFF;
+      --ink: #16181D;
+      --muted: #5C626C;
+      --line: #C8CCC4;
+      --accent: #FF6B4A;
+      --accent-dark: #D94E30;
+      --ok: #179A6D;
+      --err: #D93838;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--paper);
+      color: var(--ink);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      line-height: 1.4;
+    }
+    header {
+      background: var(--ink);
+      color: #fff;
+      padding: 16px 20px;
+      border-bottom: 4px solid var(--accent);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    header h1 {
+      margin: 0;
+      font-size: 1.15rem;
+      letter-spacing: -0.02em;
+    }
+    header a {
+      color: #EEF0EB;
+      text-decoration: none;
+      font-size: 0.9rem;
+      border: 1px solid #444B56;
+      padding: 6px 12px;
+    }
+    main {
+      max-width: 760px;
+      margin: 0 auto;
+      padding: 16px;
+      display: grid;
+      gap: 16px;
+    }
+    .panel {
+      background: var(--card);
+      border: 1px solid var(--line);
+      padding: 16px;
+    }
+    .panel h2 {
+      margin: 0 0 12px;
+      font-size: 0.85rem;
+      font-weight: 700;
+      color: var(--muted);
+      border-bottom: 1px solid var(--line);
+      padding-bottom: 8px;
+    }
+    .song-meta {
+      font-size: 0.95rem;
+      color: var(--muted);
+      margin-bottom: 8px;
+    }
+    .song-meta strong {
+      color: var(--ink);
+    }
+    .orig-box {
+      background: var(--paper);
+      border-left: 4px solid var(--accent);
+      padding: 12px;
+      margin-bottom: 14px;
+    }
+    .orig-text {
+      font-size: 1.15rem;
+      font-weight: 700;
+      color: var(--ink);
+      word-break: break-word;
+    }
+    .romaji-text {
+      font-size: 0.92rem;
+      color: var(--muted);
+      margin-top: 4px;
+      word-break: break-word;
+    }
+    label {
+      display: block;
+      font-size: 0.8rem;
+      font-weight: 700;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+    textarea {
+      width: 100%;
+      min-height: 92px;
+      padding: 10px 12px;
+      border: 1px solid var(--line);
+      background: #FAFBF9;
+      color: var(--ink);
+      font: inherit;
+      font-size: 1rem;
+      resize: vertical;
+    }
+    textarea:focus {
+      outline: 2px solid var(--accent);
+      border-color: var(--accent);
+      background: #fff;
+    }
+    .actions {
+      display: grid;
+      grid-template-columns: 1fr 1fr 1fr;
+      gap: 8px;
+      margin-top: 12px;
+    }
+    @media (max-width: 520px) {
+      .actions { grid-template-columns: 1fr; }
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border: 1px solid var(--ink);
+      background: var(--paper);
+      color: var(--ink);
+      padding: 12px 14px;
+      font-size: 0.92rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .btn:hover:not(:disabled) { background: #E0E3DC; }
+    .btn:disabled {
+      color: var(--line);
+      border-color: var(--line);
+      cursor: not-allowed;
+      background: #F7F8F5;
+    }
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent-dark);
+      color: #fff;
+    }
+    .btn-primary:hover:not(:disabled) { background: var(--accent-dark); }
+    .btn-dark {
+      background: var(--ink);
+      border-color: var(--ink);
+      color: #fff;
+    }
+    .status-bar {
+      margin-top: 12px;
+      min-height: 22px;
+      font-size: 0.9rem;
+      font-weight: 600;
+      color: var(--muted);
+    }
+    .status-ok { color: var(--ok); }
+    .status-err { color: var(--err); }
+    .verse-list {
+      display: grid;
+      gap: 0;
+      border-top: 1px solid var(--line);
+      max-height: 440px;
+      overflow-y: auto;
+    }
+    .verse-item {
+      width: 100%;
+      text-align: left;
+      background: var(--card);
+      border: none;
+      border-bottom: 1px solid var(--line);
+      padding: 10px 12px;
+      cursor: pointer;
+      display: grid;
+      gap: 2px;
+      color: var(--ink);
+      font: inherit;
+    }
+    .verse-item:hover { background: #F5F6F2; }
+    .verse-item.active {
+      background: var(--ink);
+      color: #fff;
+      border-left: 4px solid var(--accent);
+    }
+    .verse-head {
+      display: flex;
+      gap: 10px;
+      align-items: baseline;
+    }
+    .verse-time {
+      font-size: 0.78rem;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+      flex-shrink: 0;
+    }
+    .verse-item.active .verse-time { color: #B4BBC4; }
+    .verse-orig {
+      font-size: 0.95rem;
+      font-weight: 700;
+      word-break: break-word;
+    }
+    .verse-tr {
+      font-size: 0.85rem;
+      color: var(--muted);
+      padding-left: 46px;
+      word-break: break-word;
+    }
+    .verse-item.active .verse-tr { color: #D8DCE2; }
+    .empty {
+      padding: 20px 0;
+      color: var(--muted);
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Editor de traducción</h1>
+    <a href="/">Volver al reproductor</a>
+  </header>
+
+  <main>
+    <section class="panel">
+      <div class="song-meta" id="songMeta">Cargando canción actual…</div>
+      <div class="orig-box" id="origBox">
+        <div class="orig-text" id="origText">—</div>
+        <div class="romaji-text" id="romajiText" hidden></div>
+      </div>
+
+      <label for="trInput">Traducción al español de este verso</label>
+      <textarea id="trInput" placeholder="Escribe la traducción en español…" disabled></textarea>
+
+      <div class="actions">
+        <button class="btn" id="btnClear" type="button" disabled>Quitar</button>
+        <button class="btn btn-dark" id="btnRetranslate" type="button" disabled>Retraducir con IA</button>
+        <button class="btn btn-primary" id="btnSave" type="button" disabled>Guardar</button>
+      </div>
+      <div class="status-bar" id="statusBar"></div>
+    </section>
+
+    <section class="panel">
+      <h2>Todos los versos de la canción</h2>
+      <div class="verse-list" id="verseList">
+        <div class="empty">Sin letra cargada.</div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    (function () {
+      const songMetaEl = document.getElementById('songMeta');
+      const origTextEl = document.getElementById('origText');
+      const romajiTextEl = document.getElementById('romajiText');
+      const trInputEl = document.getElementById('trInput');
+      const btnClear = document.getElementById('btnClear');
+      const btnRetranslate = document.getElementById('btnRetranslate');
+      const btnSave = document.getElementById('btnSave');
+      const statusBar = document.getElementById('statusBar');
+      const verseList = document.getElementById('verseList');
+
+      let state = null;
+      let selectedIndex = 0;
+      let selectedLineText = '';
+      let pollTimer = null;
+
+      function fmtTime(sec) {
+        const s = Math.max(0, Math.floor(sec || 0));
+        const m = Math.floor(s / 60);
+        const r = s % 60;
+        return String(m).padStart(2, '0') + ':' + String(r).padStart(2, '0');
+      }
+
+      function setStatus(msg, kind) {
+        statusBar.textContent = msg || '';
+        statusBar.className = 'status-bar' + (kind === 'ok' ? ' status-ok' : kind === 'err' ? ' status-err' : '');
+      }
+
+      function renderEditor(preserveInput) {
+        const lines = (state && Array.isArray(state.lines)) ? state.lines : [];
+        const hasSong = state && lines.length > 0 && state.status !== 'no_lyrics';
+
+        if (!state || (!state.title && !state.artist)) {
+          songMetaEl.textContent = 'No hay ninguna canción activa.';
+        } else {
+          songMetaEl.innerHTML = '';
+          const strong = document.createElement('strong');
+          strong.textContent = state.title || 'Sin título';
+          songMetaEl.appendChild(strong);
+          if (state.artist) {
+            songMetaEl.appendChild(document.createTextNode(' · ' + state.artist));
+          }
+        }
+
+        if (!hasSong) {
+          origTextEl.textContent = 'Sin letra disponible';
+          romajiTextEl.hidden = true;
+          trInputEl.value = '';
+          trInputEl.disabled = true;
+          btnSave.disabled = true;
+          btnRetranslate.disabled = true;
+          btnClear.disabled = true;
+          verseList.innerHTML = '<div class="empty">Sin letra cargada.</div>';
+          return;
+        }
+
+        if (selectedIndex < 0 || selectedIndex >= lines.length) {
+          selectedIndex = 0;
+        }
+        const active = lines[selectedIndex];
+        selectedLineText = active.text;
+
+        origTextEl.textContent = active.text;
+        if (active.romaji) {
+          romajiTextEl.textContent = active.romaji;
+          romajiTextEl.hidden = false;
+        } else {
+          romajiTextEl.hidden = true;
+          romajiTextEl.textContent = '';
+        }
+
+        trInputEl.disabled = false;
+        btnSave.disabled = false;
+        btnRetranslate.disabled = false;
+        btnClear.disabled = !active.translation;
+        if (!preserveInput) {
+          trInputEl.value = active.translation || '';
+        }
+
+        verseList.innerHTML = '';
+        for (const item of lines) {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'verse-item' + (item.index === selectedIndex ? ' active' : '');
+          b.addEventListener('click', () => {
+            selectedIndex = item.index;
+            selectedLineText = item.text;
+            setStatus('', '');
+            renderEditor(false);
+            trInputEl.focus();
+          });
+
+          const head = document.createElement('div');
+          head.className = 'verse-head';
+          const tm = document.createElement('span');
+          tm.className = 'verse-time';
+          tm.textContent = fmtTime(item.time);
+          const ot = document.createElement('span');
+          ot.className = 'verse-orig';
+          ot.textContent = item.text;
+          head.appendChild(tm);
+          head.appendChild(ot);
+          b.appendChild(head);
+
+          if (item.translation) {
+            const tr = document.createElement('div');
+            tr.className = 'verse-tr';
+            tr.textContent = item.translation;
+            b.appendChild(tr);
+          }
+          verseList.appendChild(b);
+        }
+      }
+
+      async function loadState(preserveSelection, preserveInput) {
+        try {
+          const res = await fetch('/api/lyrics/edit', { cache: 'no-store' });
+          const data = await res.json();
+          state = data;
+          if (!preserveSelection) {
+            selectedIndex = typeof data.line_index === 'number' ? data.line_index : 0;
+          } else if (selectedLineText && Array.isArray(data.lines)) {
+            const found = data.lines.find((l) => l.text === selectedLineText);
+            if (found) selectedIndex = found.index;
+          }
+          renderEditor(preserveInput);
+          const activeEl = verseList.querySelector('.verse-item.active');
+          if (!preserveSelection && activeEl) {
+            activeEl.scrollIntoView({ block: 'center' });
+          }
+        } catch (err) {
+          setStatus('Error al cargar la letra: ' + err, 'err');
+        }
+      }
+
+      async function saveTranslation(value, okMsg) {
+        if (!selectedLineText) return;
+        btnSave.disabled = true;
+        btnClear.disabled = true;
+        btnRetranslate.disabled = true;
+        setStatus('Guardando…', '');
+        try {
+          const res = await fetch('/api/lyrics/override', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              line_text: selectedLineText,
+              translation: value,
+            }),
+          });
+          const data = await res.json();
+          if (!res.ok || data.status === 'error') {
+            setStatus(data.error || 'No se pudo guardar.', 'err');
+            renderEditor(true);
+            return;
+          }
+          state = data;
+          renderEditor(false);
+          setStatus(okMsg, 'ok');
+        } catch (err) {
+          setStatus('Error de red al guardar: ' + err, 'err');
+          renderEditor(true);
+        }
+      }
+
+      btnSave.addEventListener('click', () => {
+        const clean = trInputEl.value.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+        saveTranslation(clean, 'Traducción guardada. El panel se actualiza solo.');
+      });
+
+      btnClear.addEventListener('click', () => {
+        saveTranslation('', 'Traducción quitada para este verso.');
+      });
+
+      btnRetranslate.addEventListener('click', async () => {
+        if (!selectedLineText) return;
+        btnSave.disabled = true;
+        btnClear.disabled = true;
+        btnRetranslate.disabled = true;
+        setStatus('Retraduciendo este verso con la IA…', '');
+        try {
+          const res = await fetch('/api/lyrics/retranslate_line', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              line_text: selectedLineText,
+              line_index: selectedIndex,
+            }),
+          });
+          const data = await res.json();
+          if (!res.ok || data.status === 'no_lyrics') {
+            setStatus('No hay letra activa para retraducir.', 'err');
+            renderEditor(true);
+            return;
+          }
+          if (pollTimer) clearInterval(pollTimer);
+          let tries = 0;
+          pollTimer = setInterval(async () => {
+            tries += 1;
+            await loadState(true, false);
+            if (!state || state.status !== 'retranslating' || tries >= 60) {
+              clearInterval(pollTimer);
+              pollTimer = null;
+              if (state && state.status === 'saved') {
+                setStatus('Verso retraducido correctamente.', 'ok');
+              } else if (state && state.status === 'error') {
+                setStatus('La IA no pudo retraducir este verso.', 'err');
+              } else {
+                setStatus('Listo.', '');
+              }
+            }
+          }, 1500);
+        } catch (err) {
+          setStatus('Error de red al retraducir: ' + err, 'err');
+          renderEditor(true);
+        }
+      });
+
+      loadState(false, false);
+    })();
+  </script>
+</body>
+</html>

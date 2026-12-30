@@ -29,3 +29,5 @@ touch-panel/config.json
 .env
 android_app/.kotlin/
 .graphify/
+graphify-out/cache/
+graphify-out/.graphify_*

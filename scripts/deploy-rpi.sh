@@ -38,6 +38,7 @@ rsync -av --checksum \
   --include='style.css' \
   --include='visualizer.html' \
   --include='rip.html' \
+  --include='tr.html' \
   --exclude='*' \
   "${REPO}/" "${PI_HOST}:/home/guille/cdplayer/"
 rsync -av "${REPO}/docs/" "${PI_HOST}:/home/guille/cdplayer/docs/"

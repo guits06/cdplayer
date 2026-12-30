@@ -10,20 +10,23 @@ use crate::pc_audio_ffi;
 use crate::state::PlayerState;
 use std::ffi::CString;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex as AsyncMutex, RwLock};
 
-pub async fn stop_playback_unsafe(state_ref: Arc<RwLock<PlayerState>>) {
+pub fn audio_op_lock() -> &'static AsyncMutex<()> {
+    static LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| AsyncMutex::new(()))
+}
+
+pub async fn stop_playback_inner(state_ref: Arc<RwLock<PlayerState>>) {
     let children = {
         let mut s = state_ref.write().await;
         s.session_id += 1;
         s.pc_audio_active = false;
         s.pc_session_connected = false;
         s.pc_client_label.clear();
-        if let Some(saved) = s.saved_cd_artist.take() {
-            s.album_artist = saved;
-        }
+        s.pc_status_label.clear();
 
         let mut list = Vec::new();
         if let Some(p) = s.fallback_p_read.take() {
@@ -56,6 +59,11 @@ pub async fn stop_playback_unsafe(state_ref: Arc<RwLock<PlayerState>>) {
     kill_children_blocking(children).await;
 }
 
+pub async fn stop_playback_unsafe(state_ref: Arc<RwLock<PlayerState>>) {
+    let _op = audio_op_lock().lock().await;
+    stop_playback_inner(state_ref).await;
+}
+
 pub async fn start_playback_unsafe(
     state_ref: Arc<RwLock<PlayerState>>,
     bluetooth: Option<Arc<BluetoothController>>,
@@ -83,6 +91,32 @@ async fn start_playback_inner(
     seek_time: f64,
     enable_rip: bool,
 ) -> Result<(), String> {
+    let op_guard = audio_op_lock().lock().await;
+    let (res, post_lyrics, clear_lyrics) =
+        start_playback_locked(state_ref, bluetooth, lyrics.clone(), track, seek_time, enable_rip)
+            .await;
+    drop(op_guard);
+
+    if clear_lyrics {
+        if let Some(ref ly) = lyrics {
+            ly.clear().await;
+        }
+    } else if let Some(meta) = post_lyrics {
+        if let Some(ref ly) = lyrics {
+            ly.request_for_track(&meta.0, &meta.1, &meta.2, meta.3).await;
+        }
+    }
+    res
+}
+
+async fn start_playback_locked(
+    state_ref: Arc<RwLock<PlayerState>>,
+    bluetooth: Option<Arc<BluetoothController>>,
+    lyrics: Option<Arc<LyricsManager>>,
+    track: i32,
+    seek_time: f64,
+    enable_rip: bool,
+) -> (Result<(), String>, Option<(String, String, String, f64)>, bool) {
     // Ensure mutually exclusive audio modes (Bluetooth, PC Audio) are cleanly stopped
     let mut stopped_external = false;
 
@@ -92,7 +126,7 @@ async fn start_playback_inner(
     };
     if bt_active {
         if let Some(ref bt) = bluetooth {
-            bt.disable().await;
+            bt.disable_inner().await;
             stopped_external = true;
         }
     }
@@ -100,16 +134,16 @@ async fn start_playback_inner(
         stopped_external = true;
     }
 
-    stop_playback_unsafe(state_ref.clone()).await;
-
-    if stopped_external {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
+    stop_playback_inner(state_ref.clone()).await;
 
     let (session, need_tracks, dac_name) = {
         let mut s = state_ref.write().await;
         s.session_id += 1;
         let session = s.session_id;
+        s.state = "starting".to_string();
+        if pc_active {
+            s.pc_manual_block_until = Some(Instant::now() + Duration::from_secs(30));
+        }
 
         let detected = refresh_usb_dac(&mut s);
         if detected == "disconnected" {
@@ -117,11 +151,15 @@ async fn start_playback_inner(
             s.error_message =
                 "DAC SMSL SU-1 no disponible (comprueba entrada USB en el DAC)".to_string();
             tracing::warn!("Intento de reproducción con DAC SMSL SU-1 desconectado.");
-            return Err(s.error_message.clone());
+            return (Err(s.error_message.clone()), None, false);
         }
 
         (session, s.tracks.is_empty(), detected)
     };
+
+    if stopped_external {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
 
     if need_tracks {
         if let Ok((loaded_tracks, title, artist, leadout, raw_offsets)) =
@@ -132,7 +170,7 @@ async fn start_playback_inner(
                 {
                     let mut s = state_ref.write().await;
                     if s.session_id != session {
-                        return Err("Inicio de reproducción cancelado".to_string());
+                        return (Err("Inicio de reproducción cancelado".to_string()), None, false);
                     }
                     s.tracks = loaded_tracks;
                     if s.album_title.is_empty() {
@@ -160,7 +198,7 @@ async fn start_playback_inner(
     let (dev, start_lba, total_sectors, buf_ms) = {
         let mut s = state_ref.write().await;
         if s.session_id != session {
-            return Err("Inicio de reproducción cancelado".to_string());
+            return (Err("Inicio de reproducción cancelado".to_string()), None, false);
         }
 
         s.bytes_played = (seek_time * 176400.0) as u64;
@@ -215,7 +253,14 @@ async fn start_playback_inner(
     {
         let s = state_ref.read().await;
         if s.session_id != session {
-            return Err("Inicio de reproducción cancelado".to_string());
+            drop(s);
+            if ret == 0 {
+                let _ = tokio::task::spawn_blocking(|| unsafe {
+                    cdda_ffi::cdda_stop();
+                })
+                .await;
+            }
+            return (Err("Inicio de reproducción cancelado".to_string()), None, false);
         }
     }
 
@@ -227,34 +272,21 @@ async fn start_playback_inner(
             s.error_message.clear();
             s.current_track_lyrics_meta()
         };
-        if let Some(ref ly) = lyrics {
-            ly.request_for_track(&meta.0, &meta.1, &meta.2, meta.3).await;
-        }
         let sr = state_ref.clone();
         let ly = lyrics.clone();
         tokio::spawn(async move {
             monitor_playback_native(sr, ly, track, session).await;
         });
-        return Ok(());
+        return (Ok(()), Some(meta), false);
     } else if ret == -2 {
         {
             let mut s = state_ref.write().await;
-            s.cancel_active_rip("Disco expulsado");
-            s.tracks.clear();
-            s.album_title.clear();
-            s.album_artist.clear();
-            s.album_year.clear();
-            s.album_genre.clear();
-            s.rip_cover_id.clear();
-            s.cover_url.clear();
+            s.clear_disc_state("Disco expulsado");
             s.state = "no_disc".to_string();
             s.error_message.clear();
         }
-        if let Some(ref ly) = lyrics {
-            ly.clear().await;
-        }
         tracing::info!("No hay disco insertado en el lector (cdda_play=-2).");
-        return Err("No hay disco insertado en el lector".to_string());
+        return (Err("No hay disco insertado en el lector".to_string()), None, true);
     } else if ret == -3 {
         let mut s = state_ref.write().await;
         s.state = "idle".to_string();
@@ -265,7 +297,7 @@ async fn start_playback_inner(
             "DAC SMSL SU-1 no disponible (modo consola)".to_string()
         };
         tracing::warn!("DAC SMSL SU-1 no disponible en ALSA: {}", s.error_message);
-        return Err(s.error_message.clone());
+        return (Err(s.error_message.clone()), None, false);
     }
 
     if enable_rip {
@@ -275,7 +307,7 @@ async fn start_playback_inner(
             format!("Motor nativo CDDA devolvió código {}", ret)
         };
         tracing::error!("No se puede iniciar ripeo bit-perfect sin motor nativo: {}", msg);
-        return Err(msg);
+        return (Err(msg), None, false);
     }
 
     // 2. Fallback pipe: cd-read -> aplay
@@ -340,7 +372,7 @@ async fn start_playback_inner(
                             if s.session_id != session {
                                 drop(s);
                                 kill_children_blocking(vec![child_read, child_play]).await;
-                                return Err("Inicio de reproducción cancelado".to_string());
+                                return (Err("Inicio de reproducción cancelado".to_string()), None, false);
                             }
                             s.fallback_p_play = Some(child_play);
                             s.fallback_p_read = Some(child_read);
@@ -350,9 +382,6 @@ async fn start_playback_inner(
                             s.error_message.clear();
                             s.current_track_lyrics_meta()
                         };
-                        if let Some(ref ly) = lyrics {
-                            ly.request_for_track(&meta.0, &meta.1, &meta.2, meta.3).await;
-                        }
 
                         let sr = state_ref.clone();
                         tokio::spawn(async move {
@@ -367,7 +396,7 @@ async fn start_playback_inner(
                             )
                             .await;
                         });
-                        Ok(())
+                        (Ok(()), Some(meta), false)
                     }
                     Err(e) => {
                         kill_children_blocking(vec![child_play]).await;
@@ -375,12 +404,12 @@ async fn start_playback_inner(
                         s.state = "error".to_string();
                         s.error_message = format!("Error iniciando cd-read: {}", e);
                         tracing::error!("Error iniciando cd-read: {}", e);
-                        Err(s.error_message.clone())
+                        (Err(s.error_message.clone()), None, false)
                     }
                 }
             } else {
                 kill_children_blocking(vec![child_play]).await;
-                Err("No se pudo abrir stdin de aplay".to_string())
+                (Err("No se pudo abrir stdin de aplay".to_string()), None, false)
             }
         }
         Err(e) => {
@@ -388,7 +417,7 @@ async fn start_playback_inner(
             s.state = "error".to_string();
             s.error_message = format!("Error iniciando aplay: {}", e);
             tracing::error!("Error iniciando aplay: {}", e);
-            Err(s.error_message.clone())
+            (Err(s.error_message.clone()), None, false)
         }
     }
 }
@@ -554,11 +583,15 @@ pub async fn monitor_playback_native(
             unsafe {
                 cdda_ffi::cdda_get_status(&mut st);
             }
-            s.current_track = st.current_track;
-            s.bytes_played = (st.elapsed_time * 176400.0) as u64;
+            if st.current_track > 0 {
+                s.current_track = st.current_track;
+            }
+            if s.state != "paused" {
+                s.bytes_played = (st.elapsed_time * 176400.0) as u64;
+            }
             s.buffer_fill_pct = st.buffer_fill_pct;
             engine_state = st.state;
-            if engine_state == 1 && st.current_track != last_track {
+            if engine_state == 1 && st.current_track > 0 && st.current_track != last_track {
                 last_track = st.current_track;
                 track_changed_meta = Some(s.current_track_lyrics_meta());
             } else {
@@ -593,15 +626,7 @@ pub async fn monitor_playback_native(
                 ly.clear().await;
             }
             let mut s = state_ref.write().await;
-            s.cancel_active_rip("Disco expulsado");
-            s.tracks.clear();
-            s.album_title.clear();
-            s.album_artist.clear();
-            s.album_year.clear();
-            s.album_genre.clear();
-            s.rip_cover_id.clear();
-            s.cover_url.clear();
-            s.current_track = 1;
+            s.clear_disc_state("Disco expulsado");
             s.state = "no_disc".to_string();
             s.error_message.clear();
             s.last_eject_time = Instant::now();
@@ -649,21 +674,33 @@ pub async fn monitor_playback_native(
 }
 
 pub async fn pause_playback(state_ref: Arc<RwLock<PlayerState>>) {
+    let _op = audio_op_lock().lock().await;
     let to_kill = {
         let mut s = state_ref.write().await;
-        if s.state == "playing" {
-            unsafe {
-                cdda_ffi::cdda_pause();
-            }
-            s.state = "paused".to_string();
+        if s.state == "playing" || s.state == "starting" {
             if s.fallback_p_play.is_some() {
                 if let Some(start) = s.play_start_time {
                     let raw = start.elapsed().as_secs_f64() + s.seek_offset_time;
                     s.pause_position = (raw - (s.buffer_ms as f64) / 1000.0).max(0.0);
                 }
             } else {
-                s.pause_position = ((s.bytes_played as f64) / 176400.0).max(0.0);
+                let mut st = CDStatusC::default();
+                unsafe {
+                    cdda_ffi::cdda_get_status(&mut st);
+                }
+                s.pause_position = if st.elapsed_time > 0.0 {
+                    st.elapsed_time
+                } else {
+                    ((s.bytes_played as f64) / 176400.0).max(0.0)
+                };
+                if st.current_track > 0 {
+                    s.current_track = st.current_track;
+                }
             }
+            unsafe {
+                cdda_ffi::cdda_pause();
+            }
+            s.state = "paused".to_string();
 
             let mut list = Vec::new();
             if let Some(p) = s.fallback_p_play.take() {
@@ -686,7 +723,8 @@ pub async fn resume_playback(
     bluetooth: Option<Arc<BluetoothController>>,
     lyrics: Option<Arc<LyricsManager>>,
 ) {
-    let (should_restart, cur_track, pos) = {
+    let op_guard = audio_op_lock().lock().await;
+    let (should_restart, cur_track, pos, resumed_meta) = {
         let mut s = state_ref.write().await;
         if s.state == "paused" {
             let mut st = CDStatusC::default();
@@ -699,15 +737,36 @@ pub async fn resume_playback(
                 }
                 s.state = "playing".to_string();
                 s.play_start_time = Some(Instant::now());
-                return;
+                (false, s.current_track, 0.0, Some(s.current_track_lyrics_meta()))
+            } else {
+                (true, s.current_track, s.pause_position, None)
             }
-            (true, s.current_track, s.pause_position)
         } else {
-            (false, 1, 0.0)
+            (false, 1, 0.0, None)
         }
     };
 
     if should_restart {
-        start_playback_unsafe(state_ref, bluetooth, lyrics, cur_track, pos).await;
+        let (_, post_lyrics, clear_lyrics) =
+            start_playback_locked(state_ref, bluetooth, lyrics.clone(), cur_track, pos, false)
+                .await;
+        drop(op_guard);
+        if clear_lyrics {
+            if let Some(ref ly) = lyrics {
+                ly.clear().await;
+            }
+        } else if let Some(meta) = post_lyrics {
+            if let Some(ref ly) = lyrics {
+                ly.request_for_track(&meta.0, &meta.1, &meta.2, meta.3).await;
+            }
+        }
+        return;
+    }
+
+    drop(op_guard);
+    if let Some(meta) = resumed_meta {
+        if let Some(ref ly) = lyrics {
+            ly.request_for_track(&meta.0, &meta.1, &meta.2, meta.3).await;
+        }
     }
 }

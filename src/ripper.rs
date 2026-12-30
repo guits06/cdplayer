@@ -27,6 +27,8 @@ const CDDA_SECTOR_BYTES: usize = 2352;
 const BATCH_SECTORS: usize = 16; // 37,632 bytes per read from single-pass rip ring
 const UPLOAD_CHUNK_BYTES: usize = 65536;
 const TMP_SPOOL_DIR: &str = "/dev/shm";
+const MAX_ENCODE_ATTEMPTS: usize = 3;
+const ENCODE_RETRY_BACKOFF_SECS: [u64; 2] = [2, 5];
 
 struct TempPcmFile(PathBuf);
 
@@ -163,13 +165,26 @@ pub fn sanitize_path_component(raw: &str, fallback: &str) -> String {
 
 pub fn format_track_filename(track_num: i32, title: &str) -> String {
     let safe_title = sanitize_path_component(title, &format!("Pista {}", track_num));
-    format!("{:02}.{}.flac", track_num.max(0), safe_title)
+    format!("{:02} - {}.flac", track_num.max(0), safe_title)
 }
 
-pub fn compute_dest_dir(artist: &str, album: &str) -> PathBuf {
+pub fn compute_album_root_dir(artist: &str, album: &str) -> PathBuf {
     let safe_artist = sanitize_path_component(artist, "Artista Desconocido");
     let safe_album = sanitize_path_component(album, "Album Desconocido");
     rip_base_dir().join(safe_artist).join(safe_album)
+}
+
+/// Jellyfin Music layout:
+/// - Single disc: `<base>/<Artist>/<Album>/`
+/// - Multi-disc:  `<base>/<Artist>/<Album>/Disc <N>/`
+/// Avoids creating `Disc 1` when explicitly marked as a single-disc album (`1/1`).
+pub fn compute_dest_dir(artist: &str, album: &str, disc_number: u32, disc_total: u32) -> PathBuf {
+    let base = compute_album_root_dir(artist, album);
+    if disc_number > 0 && !(disc_number == 1 && disc_total == 1) {
+        base.join(format!("Disc {}", disc_number))
+    } else {
+        base
+    }
 }
 
 pub fn build_toc_param(toc_offsets: &[(i32, i32)], leadout: i32) -> Option<String> {
@@ -234,6 +249,10 @@ pub struct RipMetadataPayload {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub genre: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub disc_number: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disc_total: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cover_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cover_url: Option<String>,
@@ -255,6 +274,157 @@ pub struct VerifiedFlacHeaders {
     pub ar_v2: String,
     pub ar_match: String,
     pub ar_confidence: u32,
+    pub ar_offset_mode: String,
+    pub ar_pressing_offset: i32,
+}
+
+fn is_retryable_http_status(status: reqwest::StatusCode) -> bool {
+    status.is_server_error()
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+}
+
+fn format_accuraterip_offset(drive_offset: i32, pressing_offset: i32) -> String {
+    if pressing_offset != 0 {
+        format!("off {:+}/{:+}", drive_offset, pressing_offset)
+    } else {
+        format!("off {:+}", drive_offset)
+    }
+}
+
+struct RipLogEntry {
+    track_num: i32,
+    title: String,
+    filename: String,
+    status: String,
+    flac_bytes: u64,
+    pcm_sha256: String,
+    flac_md5: String,
+    ar_v1: String,
+    ar_v2: String,
+    ar_confidence: u32,
+    ar_offset_mode: String,
+    ar_pressing_offset: i32,
+    error: Option<String>,
+}
+
+fn format_rip_log(
+    album_artist: &str,
+    album_title: &str,
+    disc_number: u32,
+    disc_total: u32,
+    drive_offset: i32,
+    total_tracks: usize,
+    total_flac_bytes: u64,
+    entries: &[RipLogEntry],
+) -> String {
+    let mut out = String::new();
+    out.push_str("CDPlayer Bit-Perfect Rip Log\n");
+    out.push_str("============================\n");
+    out.push_str(&format!("Álbum: {} - {}\n", album_artist, album_title));
+    if disc_number > 0 {
+        if disc_total > 0 {
+            out.push_str(&format!("Disco: Disc {}/{}\n", disc_number, disc_total));
+        } else {
+            out.push_str(&format!("Disco: Disc {}\n", disc_number));
+        }
+    }
+    out.push_str(&format!("Formato: FLAC -8 (16-bit / 44.1 kHz)\n"));
+    out.push_str(&format!("Offset de lectura del lector: {:+} muestras\n", drive_offset));
+    out.push_str(&format!("Pistas totales: {}\n", total_tracks));
+    out.push_str(&format!("Tamaño FLAC total: {} bytes\n\n", total_flac_bytes));
+
+    for e in entries {
+        out.push_str(&format!("Pista {:02}: {}\n", e.track_num, e.title));
+        out.push_str(&format!("  Estado: {}\n", e.status));
+        if !e.filename.is_empty() {
+            out.push_str(&format!("  Archivo: {} ({} bytes)\n", e.filename, e.flac_bytes));
+        }
+        if !e.pcm_sha256.is_empty() {
+            out.push_str(&format!("  PCM SHA-256: {}\n", e.pcm_sha256));
+        }
+        if !e.flac_md5.is_empty() {
+            out.push_str(&format!("  FLAC MD5:    {}\n", e.flac_md5));
+        }
+        if !e.ar_v1.is_empty() || !e.ar_v2.is_empty() {
+            out.push_str(&format!(
+                "  AccurateRip: v1={} v2={} conf={} modo={} {}\n",
+                e.ar_v1,
+                e.ar_v2,
+                e.ar_confidence,
+                if e.ar_offset_mode.is_empty() {
+                    "direct"
+                } else {
+                    e.ar_offset_mode.as_str()
+                },
+                format_accuraterip_offset(drive_offset, e.ar_pressing_offset)
+            ));
+        }
+        if let Some(ref err) = e.error {
+            out.push_str(&format!("  Error: {}\n", err));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn write_rip_log_file(dest_dir: &Path, content: &str) {
+    let tmp_path = dest_dir.join(".rip.log.tmp");
+    let final_path = dest_dir.join("rip.log");
+    if let Err(e) = std::fs::write(&tmp_path, content.as_bytes()) {
+        tracing::warn!("[Rip] No se pudo escribir {}: {}", tmp_path.display(), e);
+        return;
+    }
+    apply_rip_owner_and_mode(&tmp_path, false);
+    if let Err(e) = std::fs::rename(&tmp_path, &final_path) {
+        tracing::warn!("[Rip] No se pudo renombrar {}: {}", final_path.display(), e);
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+}
+
+/// Writes Jellyfin external album artwork (`<Artist>/<Album>/cover.jpg`) atomically.
+/// Validates JPEG magic bytes so corrupt/HTML error bodies are never saved.
+fn write_album_cover_file(album_dir: &Path, jpeg_bytes: &[u8]) -> Result<PathBuf, String> {
+    if jpeg_bytes.len() < 3 || jpeg_bytes[0] != 0xFF || jpeg_bytes[1] != 0xD8 || jpeg_bytes[2] != 0xFF {
+        return Err("Bytes de portada no son un JPEG válido".to_string());
+    }
+    let tmp_path = album_dir.join(".cover.jpg.tmp");
+    let final_path = album_dir.join("cover.jpg");
+    std::fs::write(&tmp_path, jpeg_bytes)
+        .map_err(|e| format!("Error escribiendo {}: {}", tmp_path.display(), e))?;
+    apply_rip_owner_and_mode(&tmp_path, false);
+    if let Err(e) = std::fs::rename(&tmp_path, &final_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("Error renombrando {}: {}", final_path.display(), e));
+    }
+    Ok(final_path)
+}
+
+async fn save_album_cover_if_available(album_dir: PathBuf, cover_id: String, cover_url: String) {
+    let cid = cover_id.trim();
+    let curl = cover_url.trim();
+    if cid.is_empty() && curl.is_empty() {
+        return;
+    }
+    let bytes = match fetch_api_cover_proxy(
+        (!cid.is_empty()).then_some(cid),
+        (cid.is_empty() && !curl.is_empty()).then_some(curl),
+        1000,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!("[Rip] No se pudo descargar cover.jpg para Jellyfin: {}", e);
+            return;
+        }
+    };
+    let dir_clone = album_dir.clone();
+    match tokio::task::spawn_blocking(move || write_album_cover_file(&dir_clone, &bytes)).await {
+        Ok(Ok(path)) => tracing::info!("[Rip] Portada Jellyfin guardada: {}", path.display()),
+        Ok(Err(e)) => tracing::warn!("[Rip] No se pudo guardar cover.jpg: {}", e),
+        Err(e) => tracing::warn!("[Rip] Error interno guardando cover.jpg: {}", e),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -356,6 +526,10 @@ pub fn verify_bit_perfect_headers(
     }
 
     let ar_confidence = get_h("x-accuraterip-confidence").parse::<u32>().unwrap_or(0);
+    let ar_offset_mode = get_h("x-accuraterip-offset-mode");
+    let ar_pressing_offset = get_h("x-accuraterip-pressing-offset")
+        .parse::<i32>()
+        .unwrap_or(0);
 
     Ok(VerifiedFlacHeaders {
         pcm_bytes,
@@ -365,6 +539,8 @@ pub fn verify_bit_perfect_headers(
         ar_v2: get_h("x-accuraterip-v2"),
         ar_match: get_h("x-accuraterip-match"),
         ar_confidence,
+        ar_offset_mode,
+        ar_pressing_offset,
     })
 }
 
@@ -497,9 +673,12 @@ struct RipJobSnapshot {
     album_artist: String,
     album_year: String,
     album_genre: String,
+    disc_number: u32,
+    disc_total: u32,
     cover_id: String,
     cover_url: String,
     disc_toc: Option<DiscTocPayload>,
+    album_dir: PathBuf,
     dest_dir: PathBuf,
     total_sectors: u64,
     drive_offset_samples: i32,
@@ -572,7 +751,8 @@ pub async fn start_rip_job(
         } else {
             s.album_artist.clone()
         };
-        let dest_dir = compute_dest_dir(&album_artist, &album_title);
+        let album_dir = compute_album_root_dir(&album_artist, &album_title);
+        let dest_dir = compute_dest_dir(&album_artist, &album_title, s.disc_number, s.disc_total);
 
         let disc_toc = if !s.toc_offsets.is_empty() && s.toc_leadout > 0 {
             Some(DiscTocPayload {
@@ -615,6 +795,8 @@ pub async fn start_rip_job(
         rip.editor_url = detect_local_editor_url();
         rip.album_year = s.album_year.clone();
         rip.album_genre = s.album_genre.clone();
+        rip.disc_number = s.disc_number;
+        rip.disc_total = s.disc_total;
         s.rip = rip;
 
         let snap = RipJobSnapshot {
@@ -623,9 +805,12 @@ pub async fn start_rip_job(
             album_artist,
             album_year: s.album_year.clone(),
             album_genre: s.album_genre.clone(),
+            disc_number: s.disc_number,
+            disc_total: s.disc_total,
             cover_id: s.rip_cover_id.clone(),
             cover_url: safe_cover_url,
             disc_toc,
+            album_dir,
             dest_dir,
             total_sectors,
             drive_offset_samples,
@@ -674,12 +859,21 @@ async fn run_rip_pipeline(
         }
         fail_rip(
             &state_ref,
+            &cancel_flag,
             None,
             format!("No se pudo crear '{}': {}", job.dest_dir.display(), e),
         )
         .await;
         return;
     }
+
+    // Best-effort: save normalized JPEG `cover.jpg` in the album root dir for Jellyfin
+    // (never inside `Disc N/` and never blocking/failing the bit-perfect audio rip).
+    tokio::spawn(save_album_cover_if_available(
+        job.album_dir.clone(),
+        job.cover_id.clone(),
+        job.cover_url.clone(),
+    ));
 
     // Bounded to at most 2 spooled tracks in RAM tmpfs (~80–120 MiB out of 453 MiB free)
     let (spool_tx, mut spool_rx) = mpsc::channel::<Result<SpooledTrack, (Option<usize>, String)>>(2);
@@ -977,6 +1171,10 @@ async fn run_rip_pipeline(
     let mut ar_any_skipped = false;
     let mut ar_min_conf: u32 = 0;
     let mut ar_last_ver = String::new();
+    let mut ar_last_pressing_offset: i32 = 0;
+    let mut completed_ok_tracks: i32 = 0;
+    let mut failed_tracks: Vec<(i32, String)> = Vec::new();
+    let mut rip_log_entries: Vec<RipLogEntry> = Vec::new();
 
     while let Some(msg) = spool_rx.recv().await {
         if cancel_flag.load(Ordering::SeqCst) {
@@ -986,7 +1184,7 @@ async fn run_rip_pipeline(
                 cdda_ffi::cdda_rip_stop();
             }
             let _ = spool_handle.await;
-            mark_cancelled(&state_ref).await;
+            mark_cancelled(&state_ref, &cancel_flag).await;
             return;
         }
 
@@ -1000,9 +1198,9 @@ async fn run_rip_pipeline(
                 }
                 let _ = spool_handle.await;
                 if err_msg == "cancelled" {
-                    mark_cancelled(&state_ref).await;
+                    mark_cancelled(&state_ref, &cancel_flag).await;
                 } else {
-                    fail_rip(&state_ref, idx_opt, err_msg).await;
+                    fail_rip(&state_ref, &cancel_flag, idx_opt, err_msg).await;
                 }
                 return;
             }
@@ -1011,10 +1209,6 @@ async fn run_rip_pipeline(
         let idx = spooled.idx;
         let trk = &spooled.trk;
         uploading_flag.store(true, Ordering::SeqCst);
-        {
-            let mut s = state_ref.write().await;
-            s.rip.rip_stage = format!("Codificando pista {:02} en VPS (FLAC -8)...", trk.track);
-        }
 
         let track_artist = if !trk.artist.trim().is_empty() {
             trk.artist.clone()
@@ -1031,6 +1225,8 @@ async fn run_rip_pipeline(
             album_artist: job.album_artist.clone(),
             year: (!job.album_year.trim().is_empty()).then(|| job.album_year.trim().to_string()),
             genre: (!job.album_genre.trim().is_empty()).then(|| job.album_genre.trim().to_string()),
+            disc_number: (job.disc_number > 0).then_some(job.disc_number),
+            disc_total: (job.disc_total > 0).then_some(job.disc_total),
             cover_id: (!job.cover_id.trim().is_empty()).then(|| job.cover_id.trim().to_string()),
             cover_url: (job.cover_id.trim().is_empty() && !job.cover_url.trim().is_empty())
                 .then(|| job.cover_url.trim().to_string()),
@@ -1038,152 +1234,28 @@ async fn run_rip_pipeline(
         };
         let meta_b64 = build_rip_metadata_b64(&meta_payload);
 
-        let pcm_file = match tokio::fs::File::open(&spooled.file.0).await {
-            Ok(f) => f,
-            Err(e) => {
-                uploading_flag.store(false, Ordering::SeqCst);
-                cancel_flag.store(true, Ordering::SeqCst);
-                drop(spooled);
-                drop(spool_rx);
-                unsafe {
-                    cdda_ffi::cdda_rip_stop();
-                }
-                let _ = spool_handle.await;
-                fail_rip(
-                    &state_ref,
-                    Some(idx),
-                    format!("Error abriendo buffer temporal PCM: {}", e),
-                )
-                .await;
-                return;
-            }
-        };
-
-        let body_stream = futures::stream::try_unfold(pcm_file, |mut file| async move {
-            let mut chunk = vec![0u8; UPLOAD_CHUNK_BYTES];
-            let n = file.read(&mut chunk).await?;
-            if n == 0 {
-                Ok::<_, std::io::Error>(None)
-            } else {
-                chunk.truncate(n);
-                Ok(Some((Bytes::from(chunk), file)))
-            }
-        });
-
-        let resp_res = encode_client
-            .post(&api_url)
-            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-            .header(reqwest::header::CONTENT_LENGTH, spooled.expected_pcm_bytes)
-            .header("X-Rip-Metadata", meta_b64)
-            .body(reqwest::Body::wrap_stream(body_stream))
-            .send()
-            .await;
-
-        if cancel_flag.load(Ordering::SeqCst) {
-            uploading_flag.store(false, Ordering::SeqCst);
-            drop(spooled);
-            drop(spool_rx);
-            unsafe {
-                cdda_ffi::cdda_rip_stop();
-            }
-            let _ = spool_handle.await;
-            mark_cancelled(&state_ref).await;
-            return;
-        }
-
-        let resp = match resp_res {
-            Ok(r) => r,
-            Err(e) => {
-                uploading_flag.store(false, Ordering::SeqCst);
-                cancel_flag.store(true, Ordering::SeqCst);
-                drop(spooled);
-                drop(spool_rx);
-                unsafe {
-                    cdda_ffi::cdda_rip_stop();
-                }
-                let _ = spool_handle.await;
-                fail_rip(&state_ref, Some(idx), format!("Error enviando PCM al VPS: {}", e)).await;
-                return;
-            }
-        };
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let msg = resp.text().await.unwrap_or_default();
-            uploading_flag.store(false, Ordering::SeqCst);
-            cancel_flag.store(true, Ordering::SeqCst);
-            drop(spooled);
-            drop(spool_rx);
-            unsafe {
-                cdda_ffi::cdda_rip_stop();
-            }
-            let _ = spool_handle.await;
-            fail_rip(
-                &state_ref,
-                Some(idx),
-                format!("VPS /api/rip/encode HTTP {}: {}", status, msg),
-            )
-            .await;
-            return;
-        }
-
-        let verified = match verify_bit_perfect_headers(
-            resp.headers(),
-            spooled.expected_pcm_bytes,
-            &spooled.local_sha,
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                uploading_flag.store(false, Ordering::SeqCst);
-                cancel_flag.store(true, Ordering::SeqCst);
-                drop(spooled);
-                drop(spool_rx);
-                unsafe {
-                    cdda_ffi::cdda_rip_stop();
-                }
-                let _ = spool_handle.await;
-                fail_rip(&state_ref, Some(idx), format!("Verificación fallida: {}", e)).await;
-                return;
-            }
-        };
-
         let filename = format_track_filename(trk.track, &trk.title);
         let final_path = job.dest_dir.join(&filename);
         let tmp_path = job.dest_dir.join(format!(".{}.tmp", filename));
 
-        {
-            let mut s = state_ref.write().await;
-            s.rip.rip_stage = format!("Guardando {} en NFS...", filename);
+        enum AttemptOutcome {
+            Ok {
+                verified: VerifiedFlacHeaders,
+                flac_bytes: u64,
+            },
+            Cancelled,
+            FatalNfs(String),
+            TrackApiError {
+                msg: String,
+                retryable: bool,
+            },
         }
 
-        let mut flac_stream = resp.bytes_stream();
-        let mut out_file = match tokio::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp_path)
-            .await
-        {
-            Ok(f) => f,
-            Err(e) => {
-                uploading_flag.store(false, Ordering::SeqCst);
-                cancel_flag.store(true, Ordering::SeqCst);
-                drop(spooled);
-                drop(spool_rx);
-                unsafe {
-                    cdda_ffi::cdda_rip_stop();
-                }
-                let _ = spool_handle.await;
-                fail_rip(&state_ref, Some(idx), format!("Error creando archivo NFS: {}", e)).await;
-                return;
-            }
-        };
+        let mut last_api_err = String::new();
+        let mut final_success: Option<(VerifiedFlacHeaders, u64)> = None;
 
-        let mut track_flac_bytes: u64 = 0;
-        let mut write_err: Option<String> = None;
-        while let Some(chunk_res) = flac_stream.next().await {
+        for attempt in 0..MAX_ENCODE_ATTEMPTS {
             if cancel_flag.load(Ordering::SeqCst) {
-                drop(out_file);
-                let _ = tokio::fs::remove_file(&tmp_path).await;
                 uploading_flag.store(false, Ordering::SeqCst);
                 drop(spooled);
                 drop(spool_rx);
@@ -1191,83 +1263,284 @@ async fn run_rip_pipeline(
                     cdda_ffi::cdda_rip_stop();
                 }
                 let _ = spool_handle.await;
-                mark_cancelled(&state_ref).await;
+                mark_cancelled(&state_ref, &cancel_flag).await;
                 return;
             }
-            match chunk_res {
-                Ok(chunk) => {
-                    if let Err(e) = out_file.write_all(&chunk).await {
-                        write_err = Some(format!("Error escribiendo en NFS: {}", e));
-                        break;
-                    }
-                    track_flac_bytes += chunk.len() as u64;
-                }
+
+            {
+                let mut s = state_ref.write().await;
+                s.rip.rip_stage = if attempt == 0 {
+                    format!("Codificando pista {:02} en VPS (FLAC -8)...", trk.track)
+                } else {
+                    format!(
+                        "Reintentando pista {:02} en VPS ({}/{})...",
+                        trk.track,
+                        attempt + 1,
+                        MAX_ENCODE_ATTEMPTS
+                    )
+                };
+            }
+
+            let pcm_file = match tokio::fs::File::open(&spooled.file.0).await {
+                Ok(f) => f,
                 Err(e) => {
-                    write_err = Some(format!("Error descargando FLAC del VPS: {}", e));
+                    uploading_flag.store(false, Ordering::SeqCst);
+                    cancel_flag.store(true, Ordering::SeqCst);
+                    drop(spooled);
+                    drop(spool_rx);
+                    unsafe {
+                        cdda_ffi::cdda_rip_stop();
+                    }
+                    let _ = spool_handle.await;
+                    fail_rip(
+                        &state_ref,
+                        &cancel_flag,
+                        Some(idx),
+                        format!("Error abriendo buffer temporal PCM: {}", e),
+                    )
+                    .await;
+                    return;
+                }
+            };
+
+            let body_stream = futures::stream::try_unfold(pcm_file, |mut file| async move {
+                let mut chunk = vec![0u8; UPLOAD_CHUNK_BYTES];
+                let n = file.read(&mut chunk).await?;
+                if n == 0 {
+                    Ok::<_, std::io::Error>(None)
+                } else {
+                    chunk.truncate(n);
+                    Ok(Some((Bytes::from(chunk), file)))
+                }
+            });
+
+            let attempt_res = async {
+                let resp = match encode_client
+                    .post(&api_url)
+                    .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                    .header(reqwest::header::CONTENT_LENGTH, spooled.expected_pcm_bytes)
+                    .header("X-Rip-Metadata", &meta_b64)
+                    .body(reqwest::Body::wrap_stream(body_stream))
+                    .send()
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return AttemptOutcome::TrackApiError {
+                            msg: format!("Error enviando PCM al VPS: {}", e),
+                            retryable: true,
+                        };
+                    }
+                };
+
+                if cancel_flag.load(Ordering::SeqCst) {
+                    return AttemptOutcome::Cancelled;
+                }
+
+                if !resp.status().is_success() {
+                    let status = resp.status();
+                    let msg = resp.text().await.unwrap_or_default();
+                    return AttemptOutcome::TrackApiError {
+                        msg: format!("VPS /api/rip/encode HTTP {}: {}", status, msg),
+                        retryable: is_retryable_http_status(status),
+                    };
+                }
+
+                let verified = match verify_bit_perfect_headers(
+                    resp.headers(),
+                    spooled.expected_pcm_bytes,
+                    &spooled.local_sha,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return AttemptOutcome::TrackApiError {
+                            msg: format!("Verificación fallida: {}", e),
+                            retryable: true,
+                        };
+                    }
+                };
+
+                {
+                    let mut s = state_ref.write().await;
+                    s.rip.rip_stage = format!("Guardando {} en NFS...", filename);
+                }
+
+                let mut out_file = match tokio::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&tmp_path)
+                    .await
+                {
+                    Ok(f) => f,
+                    Err(e) => {
+                        return AttemptOutcome::FatalNfs(format!(
+                            "Error creando archivo NFS: {}",
+                            e
+                        ));
+                    }
+                };
+
+                let mut flac_stream = resp.bytes_stream();
+                let mut track_flac_bytes: u64 = 0;
+                while let Some(chunk_res) = flac_stream.next().await {
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        drop(out_file);
+                        let _ = tokio::fs::remove_file(&tmp_path).await;
+                        return AttemptOutcome::Cancelled;
+                    }
+                    match chunk_res {
+                        Ok(chunk) => {
+                            if let Err(e) = out_file.write_all(&chunk).await {
+                                drop(out_file);
+                                let _ = tokio::fs::remove_file(&tmp_path).await;
+                                return AttemptOutcome::FatalNfs(format!(
+                                    "Error escribiendo en NFS: {}",
+                                    e
+                                ));
+                            }
+                            track_flac_bytes += chunk.len() as u64;
+                        }
+                        Err(e) => {
+                            drop(out_file);
+                            let _ = tokio::fs::remove_file(&tmp_path).await;
+                            return AttemptOutcome::TrackApiError {
+                                msg: format!("Error descargando FLAC del VPS: {}", e),
+                                retryable: true,
+                            };
+                        }
+                    }
+                }
+
+                if let Err(e) = out_file.sync_all().await {
+                    drop(out_file);
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    return AttemptOutcome::FatalNfs(format!("Error fsync en NFS: {}", e));
+                }
+                drop(out_file);
+
+                let tmp_own = tmp_path.clone();
+                let _ =
+                    tokio::task::spawn_blocking(move || apply_rip_owner_and_mode(&tmp_own, false))
+                        .await;
+
+                if let Err(e) = tokio::fs::rename(&tmp_path, &final_path).await {
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    return AttemptOutcome::FatalNfs(format!(
+                        "Error renombrando FLAC en NFS: {}",
+                        e
+                    ));
+                }
+
+                AttemptOutcome::Ok {
+                    verified,
+                    flac_bytes: track_flac_bytes,
+                }
+            }
+            .await;
+
+            match attempt_res {
+                AttemptOutcome::Ok {
+                    verified,
+                    flac_bytes,
+                } => {
+                    final_success = Some((verified, flac_bytes));
+                    break;
+                }
+                AttemptOutcome::Cancelled => {
+                    uploading_flag.store(false, Ordering::SeqCst);
+                    drop(spooled);
+                    drop(spool_rx);
+                    unsafe {
+                        cdda_ffi::cdda_rip_stop();
+                    }
+                    let _ = spool_handle.await;
+                    mark_cancelled(&state_ref, &cancel_flag).await;
+                    return;
+                }
+                AttemptOutcome::FatalNfs(err) => {
+                    uploading_flag.store(false, Ordering::SeqCst);
+                    cancel_flag.store(true, Ordering::SeqCst);
+                    drop(spooled);
+                    drop(spool_rx);
+                    unsafe {
+                        cdda_ffi::cdda_rip_stop();
+                    }
+                    let _ = spool_handle.await;
+                    fail_rip(&state_ref, &cancel_flag, Some(idx), err).await;
+                    return;
+                }
+                AttemptOutcome::TrackApiError { msg, retryable } => {
+                    last_api_err = msg;
+                    if retryable && attempt + 1 < MAX_ENCODE_ATTEMPTS {
+                        let wait_s = ENCODE_RETRY_BACKOFF_SECS
+                            .get(attempt)
+                            .copied()
+                            .unwrap_or(5);
+                        tracing::warn!(
+                            "[Rip] Pista {:02} falló (intento {}/{}): {} — reintentando en {} s",
+                            trk.track,
+                            attempt + 1,
+                            MAX_ENCODE_ATTEMPTS,
+                            last_api_err,
+                            wait_s
+                        );
+                        tokio::time::sleep(Duration::from_secs(wait_s)).await;
+                        continue;
+                    }
                     break;
                 }
             }
         }
-        if let Some(err) = write_err {
-            drop(out_file);
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            uploading_flag.store(false, Ordering::SeqCst);
-            cancel_flag.store(true, Ordering::SeqCst);
-            drop(spooled);
-            drop(spool_rx);
-            unsafe {
-                cdda_ffi::cdda_rip_stop();
-            }
-            let _ = spool_handle.await;
-            fail_rip(&state_ref, Some(idx), err).await;
-            return;
-        }
-        if let Err(e) = out_file.sync_all().await {
-            drop(out_file);
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            uploading_flag.store(false, Ordering::SeqCst);
-            cancel_flag.store(true, Ordering::SeqCst);
-            drop(spooled);
-            drop(spool_rx);
-            unsafe {
-                cdda_ffi::cdda_rip_stop();
-            }
-            let _ = spool_handle.await;
-            fail_rip(&state_ref, Some(idx), format!("Error fsync en NFS: {}", e)).await;
-            return;
-        }
-        drop(out_file);
-        let tmp_own = tmp_path.clone();
-        let _ = tokio::task::spawn_blocking(move || apply_rip_owner_and_mode(&tmp_own, false)).await;
-
-        if let Err(e) = tokio::fs::rename(&tmp_path, &final_path).await {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            uploading_flag.store(false, Ordering::SeqCst);
-            cancel_flag.store(true, Ordering::SeqCst);
-            drop(spooled);
-            drop(spool_rx);
-            unsafe {
-                cdda_ffi::cdda_rip_stop();
-            }
-            let _ = spool_handle.await;
-            fail_rip(&state_ref, Some(idx), format!("Error renombrando FLAC en NFS: {}", e)).await;
-            return;
-        }
 
         cumulative_sectors += spooled.track_sectors;
-        total_flac_bytes += track_flac_bytes;
         let track_num = trk.track;
+        let track_title = trk.title.clone();
+        let local_sha = spooled.local_sha.clone();
         drop(spooled); // immediately release /dev/shm RAM
         uploading_flag.store(false, Ordering::SeqCst);
 
+        let Some((verified, track_flac_bytes)) = final_success else {
+            tracing::error!(
+                "[Rip] Pista {:02} omitida tras error de API (continúa con las siguientes): {}",
+                track_num,
+                last_api_err
+            );
+            failed_tracks.push((track_num, last_api_err.clone()));
+            rip_log_entries.push(RipLogEntry {
+                track_num,
+                title: track_title,
+                filename: String::new(),
+                status: "error".to_string(),
+                flac_bytes: 0,
+                pcm_sha256: local_sha,
+                flac_md5: String::new(),
+                ar_v1: String::new(),
+                ar_v2: String::new(),
+                ar_confidence: 0,
+                ar_offset_mode: String::new(),
+                ar_pressing_offset: 0,
+                error: Some(last_api_err.clone()),
+            });
+            let mut s = state_ref.write().await;
+            if idx < s.rip.track_states.len() {
+                s.rip.track_states[idx] = "error".to_string();
+            }
+            s.rip.rip_error = format!("Pista {:02}: {}", track_num, last_api_err);
+            continue;
+        };
+
+        total_flac_bytes += track_flac_bytes;
+        completed_ok_tracks += 1;
+
         let free_gb = nfs_free_gb(&job.dest_dir);
 
-        let track_verified = verified.ar_match == "v2" || verified.ar_match == "v1";
-        match verified.ar_match.as_str() {
+        let track_state = match verified.ar_match.as_str() {
             "v2" | "v1" => {
                 ar_checked += 1;
                 ar_ok += 1;
                 ar_last_ver = verified.ar_match.clone();
+                ar_last_pressing_offset = verified.ar_pressing_offset;
                 if verified.ar_confidence > 0 {
                     ar_min_conf = if ar_min_conf == 0 {
                         verified.ar_confidence
@@ -1275,38 +1548,34 @@ async fn run_rip_pipeline(
                         ar_min_conf.min(verified.ar_confidence)
                     };
                 }
+                "verified"
             }
             "mismatch" => {
                 ar_checked += 1;
                 ar_mismatches += 1;
+                "mismatch"
             }
             "not_found" => {
                 ar_not_found += 1;
+                "done"
             }
             _ => {
                 ar_any_skipped = true;
+                "done"
             }
-        }
+        };
 
+        let off_str = format_accuraterip_offset(job.drive_offset_samples, ar_last_pressing_offset);
         let ar_label = if ar_checked > 0 && ar_mismatches == 0 {
             if ar_min_conf > 0 {
-                format!(
-                    "AR{} · conf. {} · off {:+}",
-                    ar_last_ver, ar_min_conf, job.drive_offset_samples
-                )
+                format!("AR{} · conf. {} · {}", ar_last_ver, ar_min_conf, off_str)
             } else {
-                format!(
-                    "AR{} verificada · off {:+}",
-                    ar_last_ver, job.drive_offset_samples
-                )
+                format!("AR{} verificada · {}", ar_last_ver, off_str)
             }
         } else if ar_checked > 0 {
-            format!(
-                "{} ok · {} dif. · off {:+}",
-                ar_ok, ar_mismatches, job.drive_offset_samples
-            )
+            format!("{} ok · {} dif. · {}", ar_ok, ar_mismatches, off_str)
         } else if ar_not_found > 0 {
-            format!("No en BD AccurateRip · off {:+}", job.drive_offset_samples)
+            format!("No en BD AccurateRip · {}", off_str)
         } else if ar_any_skipped {
             "CRC ok · sin TOC".to_string()
         } else {
@@ -1314,25 +1583,38 @@ async fn run_rip_pipeline(
         };
 
         tracing::info!(
-            "[Rip] Pista {:02} guardada bit-perfect: {} ({} B FLAC, MD5={}, AR={} conf={} off={:+})",
+            "[Rip] Pista {:02} guardada bit-perfect: {} ({} B FLAC, MD5={}, AR={} conf={} modo={} {})",
             track_num,
             final_path.display(),
             track_flac_bytes,
             verified.flac_md5,
             verified.ar_match,
             verified.ar_confidence,
-            job.drive_offset_samples
+            verified.ar_offset_mode,
+            format_accuraterip_offset(job.drive_offset_samples, verified.ar_pressing_offset)
         );
+
+        rip_log_entries.push(RipLogEntry {
+            track_num,
+            title: track_title,
+            filename,
+            status: verified.ar_match.clone(),
+            flac_bytes: track_flac_bytes,
+            pcm_sha256: verified.pcm_sha256,
+            flac_md5: verified.flac_md5,
+            ar_v1: verified.ar_v1,
+            ar_v2: verified.ar_v2,
+            ar_confidence: verified.ar_confidence,
+            ar_offset_mode: verified.ar_offset_mode,
+            ar_pressing_offset: verified.ar_pressing_offset,
+            error: None,
+        });
 
         let mut s = state_ref.write().await;
         if idx < s.rip.track_states.len() {
-            s.rip.track_states[idx] = if track_verified {
-                "verified".to_string()
-            } else {
-                "done".to_string()
-            };
+            s.rip.track_states[idx] = track_state.to_string();
         }
-        s.rip.completed_tracks = (idx + 1) as i32;
+        s.rip.completed_tracks = completed_ok_tracks;
         s.rip.bytes_written = total_flac_bytes;
         s.rip.nfs_free_gb = free_gb;
         s.rip.est_total_bytes = s.rip.est_total_bytes.max(total_flac_bytes);
@@ -1344,29 +1626,79 @@ async fn run_rip_pipeline(
 
     let _ = spool_handle.await;
     if cancel_flag.load(Ordering::SeqCst) {
-        mark_cancelled(&state_ref).await;
+        mark_cancelled(&state_ref, &cancel_flag).await;
         return;
     }
 
+    let log_content = format_rip_log(
+        &job.album_artist,
+        &job.album_title,
+        job.disc_number,
+        job.disc_total,
+        job.drive_offset_samples,
+        job.tracks.len(),
+        total_flac_bytes,
+        &rip_log_entries,
+    );
+    let dest_for_log = job.dest_dir.clone();
+    let _ = tokio::task::spawn_blocking(move || write_rip_log_file(&dest_for_log, &log_content))
+        .await;
+
     let mut s = state_ref.write().await;
+    let is_current_job = s
+        .rip_cancel
+        .as_ref()
+        .is_some_and(|f| Arc::ptr_eq(f, &cancel_flag));
+    if !is_current_job {
+        return;
+    }
     s.rip_cancel = None;
     s.rip.active = false;
-    s.rip.rip_status = "done".to_string();
-    s.rip.rip_stage = "Copia FLAC bit-perfect completada".to_string();
     s.rip.disc_pct = 100.0;
     s.rip.track_pct = 100.0;
     s.rip.eta_seconds = 0;
-    s.rip.rip_error.clear();
-    tracing::info!(
-        "[Rip] Disco completado: {} ({} bytes FLAC totales, {} sectores)",
-        job.dest_dir.display(),
-        total_flac_bytes,
-        cumulative_sectors
-    );
+    if failed_tracks.is_empty() {
+        s.rip.rip_status = "done".to_string();
+        s.rip.rip_stage = "Copia FLAC bit-perfect completada".to_string();
+        s.rip.rip_error.clear();
+        tracing::info!(
+            "[Rip] Disco completado: {} ({} bytes FLAC totales, {} sectores)",
+            job.dest_dir.display(),
+            total_flac_bytes,
+            cumulative_sectors
+        );
+    } else {
+        let nums: Vec<String> = failed_tracks
+            .iter()
+            .map(|(n, _)| format!("{:02}", n))
+            .collect();
+        let summary = format!(
+            "Completado con {} pista(s) con error: {}",
+            failed_tracks.len(),
+            nums.join(", ")
+        );
+        s.rip.rip_status = "error".to_string();
+        s.rip.rip_stage = summary.clone();
+        s.rip.rip_error = summary.clone();
+        tracing::warn!(
+            "[Rip] {} en {} ({} bytes FLAC guardados, {} sectores)",
+            summary,
+            job.dest_dir.display(),
+            total_flac_bytes,
+            cumulative_sectors
+        );
+    }
 }
 
-async fn mark_cancelled(state_ref: &Arc<RwLock<PlayerState>>) {
+async fn mark_cancelled(state_ref: &Arc<RwLock<PlayerState>>, cancel_flag: &Arc<AtomicBool>) {
     let mut s = state_ref.write().await;
+    let is_current_job = s
+        .rip_cancel
+        .as_ref()
+        .is_some_and(|f| Arc::ptr_eq(f, cancel_flag));
+    if !is_current_job {
+        return;
+    }
     s.rip_cancel = None;
     s.rip.active = false;
     s.rip.rip_status = "cancelled".to_string();
@@ -1374,8 +1706,20 @@ async fn mark_cancelled(state_ref: &Arc<RwLock<PlayerState>>) {
     tracing::info!("[Rip] Ripeo cancelado por el usuario.");
 }
 
-async fn fail_rip(state_ref: &Arc<RwLock<PlayerState>>, idx: Option<usize>, reason: String) {
+async fn fail_rip(
+    state_ref: &Arc<RwLock<PlayerState>>,
+    cancel_flag: &Arc<AtomicBool>,
+    idx: Option<usize>,
+    reason: String,
+) {
     let mut s = state_ref.write().await;
+    let is_current_job = s
+        .rip_cancel
+        .as_ref()
+        .is_some_and(|f| Arc::ptr_eq(f, cancel_flag));
+    if !is_current_job {
+        return;
+    }
     s.rip_cancel = None;
     if let Some(i) = idx {
         if i < s.rip.track_states.len() {
@@ -1399,7 +1743,35 @@ mod tests {
         assert_eq!(sanitize_path_component("AC/DC: Live*?", "fb"), "AC_DC_ Live__");
         assert_eq!(sanitize_path_component("..Timely!!..", "fb"), "Timely!!");
         assert_eq!(sanitize_path_component("   ...  ", "Fallback"), "Fallback");
-        assert_eq!(format_track_filename(4, "悲しみがとまらない"), "04.悲しみがとまらない.flac");
+        assert_eq!(format_track_filename(4, "悲しみがとまらない"), "04 - 悲しみがとまらない.flac");
+        let single_dir = compute_dest_dir("Anri", "Timely!!", 0, 0);
+        assert!(single_dir.ends_with("Anri/Timely!!"));
+        let explicit_single = compute_dest_dir("Anri", "Timely!!", 1, 1);
+        assert!(explicit_single.ends_with("Anri/Timely!!"));
+        let multi_disc1 = compute_dest_dir("Anri", "Timely!!", 1, 2);
+        assert!(multi_disc1.ends_with("Anri/Timely!!/Disc 1"));
+        let multi_disc2 = compute_dest_dir("Anri", "Timely!!", 2, 0);
+        assert!(multi_disc2.ends_with("Anri/Timely!!/Disc 2"));
+        let album_root = compute_album_root_dir("Anri", "Timely!!");
+        assert_eq!(multi_disc2.parent(), Some(album_root.as_path()));
+    }
+
+    #[test]
+    fn write_album_cover_file_validates_jpeg_and_writes_atomically() {
+        let dir = std::env::temp_dir().join(format!(
+            "cdplayer_cover_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        assert!(write_album_cover_file(&dir, b"<html>not jpeg</html>").is_err());
+        assert!(!dir.join("cover.jpg").exists());
+
+        let fake_jpg = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        let saved = write_album_cover_file(&dir, &fake_jpg).expect("valid jpeg");
+        assert_eq!(saved, dir.join("cover.jpg"));
+        assert_eq!(std::fs::read(&saved).expect("read cover"), fake_jpg);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1413,6 +1785,8 @@ mod tests {
             album_artist: "Anri".to_string(),
             year: Some("1983".to_string()),
             genre: Some("City Pop".to_string()),
+            disc_number: Some(2),
+            disc_total: Some(3),
             cover_id: Some("abcd".to_string()),
             cover_url: None,
             disc_toc: Some(DiscTocPayload {
@@ -1428,6 +1802,8 @@ mod tests {
             .expect("valid base64");
         let val: serde_json::Value = serde_json::from_slice(&raw).expect("valid json");
         assert_eq!(val["track_number"], 1);
+        assert_eq!(val["disc_number"], 2);
+        assert_eq!(val["disc_total"], 3);
         assert_eq!(val["cover_id"], "abcd");
         assert!(val.get("cover_url").is_none());
         assert_eq!(val["disc_toc"]["leadout_lba"], 183245);
@@ -1446,16 +1822,81 @@ mod tests {
         h.insert("x-accuraterip-v2", HeaderValue::from_static("a4fe22d7"));
         h.insert("x-accuraterip-match", HeaderValue::from_static("v2"));
         h.insert("x-accuraterip-confidence", HeaderValue::from_static("10"));
+        h.insert("x-accuraterip-offset-mode", HeaderValue::from_static("pressing_offset"));
+        h.insert("x-accuraterip-pressing-offset", HeaderValue::from_static("6"));
 
         let ok = verify_bit_perfect_headers(&h, 882000, sha).expect("should match");
         assert_eq!(ok.flac_md5, md5);
         assert_eq!(ok.ar_match, "v2");
         assert_eq!(ok.ar_confidence, 10);
+        assert_eq!(ok.ar_offset_mode, "pressing_offset");
+        assert_eq!(ok.ar_pressing_offset, 6);
 
         assert!(verify_bit_perfect_headers(&h, 882004, sha).is_err());
         assert!(verify_bit_perfect_headers(&h, 882000, "ffff").is_err());
         h.insert("x-sector-aligned", HeaderValue::from_static("false"));
         assert!(verify_bit_perfect_headers(&h, 882000, sha).is_err());
+    }
+
+    #[test]
+    fn retry_status_offset_format_and_rip_log() {
+        assert!(is_retryable_http_status(reqwest::StatusCode::INTERNAL_SERVER_ERROR));
+        assert!(is_retryable_http_status(reqwest::StatusCode::BAD_GATEWAY));
+        assert!(is_retryable_http_status(reqwest::StatusCode::SERVICE_UNAVAILABLE));
+        assert!(is_retryable_http_status(reqwest::StatusCode::TOO_MANY_REQUESTS));
+        assert!(is_retryable_http_status(reqwest::StatusCode::REQUEST_TIMEOUT));
+        assert!(!is_retryable_http_status(reqwest::StatusCode::BAD_REQUEST));
+        assert!(!is_retryable_http_status(reqwest::StatusCode::UNAUTHORIZED));
+
+        assert_eq!(format_accuraterip_offset(103, 0), "off +103");
+        assert_eq!(format_accuraterip_offset(103, 6), "off +103/+6");
+        assert_eq!(format_accuraterip_offset(103, -12), "off +103/-12");
+
+        let log = format_rip_log(
+            "Conchita",
+            "Incendios",
+            2,
+            2,
+            103,
+            2,
+            123456,
+            &[
+                RipLogEntry {
+                    track_num: 1,
+                    title: "Lo hicimos".into(),
+                    filename: "01 - Lo hicimos.flac".into(),
+                    status: "v2".into(),
+                    flac_bytes: 123456,
+                    pcm_sha256: "abc".into(),
+                    flac_md5: "def".into(),
+                    ar_v1: "11111111".into(),
+                    ar_v2: "22222222".into(),
+                    ar_confidence: 1,
+                    ar_offset_mode: "pressing_offset".into(),
+                    ar_pressing_offset: 6,
+                    error: None,
+                },
+                RipLogEntry {
+                    track_num: 10,
+                    title: "Cómo no te voy a querer".into(),
+                    filename: String::new(),
+                    status: "error".into(),
+                    flac_bytes: 0,
+                    pcm_sha256: "xyz".into(),
+                    flac_md5: String::new(),
+                    ar_v1: String::new(),
+                    ar_v2: String::new(),
+                    ar_confidence: 0,
+                    ar_offset_mode: String::new(),
+                    ar_pressing_offset: 0,
+                    error: Some("HTTP 500".into()),
+                },
+            ],
+        );
+        assert!(log.contains("Disco: Disc 2/2"));
+        assert!(log.contains("off +103/+6"));
+        assert!(log.contains("Cómo no te voy a querer"));
+        assert!(log.contains("Error: HTTP 500"));
     }
 
     #[test]

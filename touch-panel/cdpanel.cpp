@@ -27,6 +27,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <csignal>
 #include <cstdio>
 #include <deque>
 #include <fstream>
@@ -272,6 +273,8 @@ struct RipData {
     std::string editor_url;
     std::string album_year;
     std::string album_genre;
+    int disc_number = 0;
+    int disc_total = 0;
 };
 
 struct PlayerData {
@@ -309,6 +312,8 @@ static std::mutex g_state_mutex;
 static PlayerData g_player;
 static Uint32 g_last_status_tick = 0;
 static std::atomic<bool> g_running(true);
+static volatile sig_atomic_t g_sig_stop = 0;
+static void handle_stop_signal(int) { g_sig_stop = 1; }
 static bool g_dragging_vol_l = false;
 static bool g_dragging_vol_r = false;
 static Uint32 g_last_vol_send_time = 0;
@@ -442,6 +447,30 @@ static std::string json_extract_string(const std::string& json, const std::strin
             else if (next == 'n') { out.push_back('\n'); i++; continue; }
         }
         out.push_back(raw[i]);
+    }
+    return out;
+}
+
+static std::string json_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '\\': out += "\\\\"; break;
+            case '"':  out += "\\\""; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
     }
     return out;
 }
@@ -849,6 +878,8 @@ static void network_worker_func() {
                 data.rip.editor_url = json_extract_string(rip_obj, "editor_url");
                 data.rip.album_year = json_extract_string(rip_obj, "album_year");
                 data.rip.album_genre = json_extract_string(rip_obj, "album_genre");
+                data.rip.disc_number = (int)json_extract_number(rip_obj, "disc_number", 0);
+                data.rip.disc_total = (int)json_extract_number(rip_obj, "disc_total", 0);
             }
 
             std::string raw_cover = json_extract_string(json, "cover_url");
@@ -1358,6 +1389,32 @@ static Uint32 g_play_hold_start = 0;
 static SDL_Rect g_play_hold_rect{0, 0, 0, 0};
 static const Uint32 PLAY_HOLD_MS = 750;
 
+enum TrModal {
+    TR_MODAL_NONE = 0,
+    TR_MODAL_EDIT = 1
+};
+struct TrEditState {
+    std::string song_key;
+    int line_index = -1;
+    std::string line_text;
+    std::string romaji;
+    std::string initial_translation;
+    std::string current_translation;
+    std::string editor_url;
+};
+struct LyricVerseHit {
+    SDL_Rect r;
+    int idx;
+};
+static TrModal g_tr_modal = TR_MODAL_NONE;
+static TrEditState g_tr_edit;
+static std::vector<LyricVerseHit> g_lyric_verse_hits;
+static bool g_lyric_hold_active = false;
+static bool g_lyric_hold_triggered = false;
+static Uint32 g_lyric_hold_start = 0;
+static int g_lyric_hold_idx = -1;
+static const Uint32 LYRIC_HOLD_MS = 650;
+
 // --- DYNAMIC ALSA DAC DETECTION (KERNEL LEVEL) ---
 struct RealDacInfo {
     bool connected = false;
@@ -1508,7 +1565,8 @@ enum Act {
     A_NONE, A_BT, A_PC, A_PREV, A_PLAY, A_NEXT, A_EJECT, A_TRACK, A_SEEK,
     A_LYRICS, A_LYRICS_AREA, A_BACK, A_GO_PLAYER, A_GO_DAC, A_GO_VOL, A_MUTE_L, A_MUTE_R,
     A_RESET, A_MUTE_BOTH, A_GO_RIP, A_RIP_CANCEL, A_RIP_DISMISS, A_RIP_DETAILS,
-    A_MODAL_NO, A_MODAL_YES, A_MODAL_EDIT_WEB, A_MODAL_START_RIP
+    A_MODAL_NO, A_MODAL_YES, A_MODAL_EDIT_WEB, A_MODAL_START_RIP,
+    A_TR_CLOSE, A_TR_CLEAR, A_TR_RETRANSLATE
 };
 struct Hit { SDL_Rect r; Act a; int arg; };
 static std::vector<Hit> g_hits;
@@ -2032,6 +2090,7 @@ static void draw_karaoke_line(SDL_Renderer* r, FontPair f, const std::string& li
 
 static void lyrics_panel(SDL_Renderer* r, const UiFonts& f, double t, Uint32 now, float dt) {
     refresh_lyrics_file(now);
+    g_lyric_verse_hits.clear();
     draw_vertical_gradient(r, 320, 0, 480, 480, g_theme_cur.bg_mid, g_theme_cur.bg_deep);
     g_hits.push_back({{320, 0, 480, 480}, A_LYRICS_AREA, 0});
 
@@ -2181,6 +2240,17 @@ static void lyrics_panel(SDL_Renderer* r, const UiFonts& f, double t, Uint32 now
                  348, ty0 + (int)k * tr_step, 0, false, false, tr_alpha);
         }
     }
+    {
+        int vy0 = std::max(12, y_cur - 4);
+        int vy1 = std::min(468, y_cur + h_cur + 4);
+        if (vy1 > vy0 + 12) {
+            g_lyric_verse_hits.push_back({{320, vy0, 480, vy1 - vy0}, cur});
+            if (g_lyric_hold_active && g_lyric_hold_idx == cur && now >= g_lyric_hold_start + 120) {
+                float hold_frac = std::clamp((now - g_lyric_hold_start) / (float)LYRIC_HOLD_MS, 0.0f, 1.0f);
+                fill(r, 348, vy1 - 4, (int)std::lround(412.0f * hold_frac), 4, g_theme_cur.accent);
+            }
+        }
+    }
 
     auto draw_adjacent_verse = [&](int idx, int y_start) {
         WrappedLyricEntry& entry = ensure_wrapped((size_t)idx, lf, false, true);
@@ -2225,6 +2295,15 @@ static void lyrics_panel(SDL_Renderer* r, const UiFonts& f, double t, Uint32 now
                 if (tr_alpha < 12) continue;
                 text(r, lf.tr, entry.tr_lines[k].text, tr_col,
                      348, ly, 0, false, false, tr_alpha);
+            }
+        }
+        int vy0 = std::max(12, y_start - 4);
+        int vy1 = std::min(468, y_start + h_i + 4);
+        if (vy1 > vy0 + 12) {
+            g_lyric_verse_hits.push_back({{320, vy0, 480, vy1 - vy0}, idx});
+            if (g_lyric_hold_active && g_lyric_hold_idx == idx && now >= g_lyric_hold_start + 120) {
+                float hold_frac = std::clamp((now - g_lyric_hold_start) / (float)LYRIC_HOLD_MS, 0.0f, 1.0f);
+                fill(r, 348, vy1 - 4, (int)std::lround(412.0f * hold_frac), 4, g_theme_cur.accent);
             }
         }
     };
@@ -2274,7 +2353,8 @@ static void draw_player(SDL_Renderer* r, const UiFonts& f, const PlayerData& p, 
                         SDL_Texture* cover, SDL_Texture* loading_disc,
                         double display_elapsed, Uint32 now, float dt) {
     fill(r, 0, 0, 800, 480, UI_PAPER);
-    bool playing = p.bluetooth_active ? (p.bt_status == "playing") : (p.state == "playing");
+    bool playing = p.bluetooth_active ? (p.bt_status == "playing")
+                                      : (p.state == "playing" || p.state == "starting");
     bool rip_locked = p.rip.active;
     double prog = p.track_duration > 0 ? std::clamp(display_elapsed / p.track_duration, 0.0, 1.0) : 0.0;
     bool eject_busy = (now < g_eject_feedback_until);
@@ -2318,9 +2398,24 @@ static void draw_player(SDL_Renderer* r, const UiFonts& f, const PlayerData& p, 
             // Pushed after cover_panel() so reverse hit-test selects A_GO_RIP over A_LYRICS
             g_hits.push_back({{0, 434, 480, 46}, A_GO_RIP, 0});
         }
+        std::string cd_sub;
+        if (!p.error_message.empty() && p.state == "error") {
+            cd_sub = p.error_message;
+        } else {
+            cd_sub = p.album_artist;
+            if (!p.rip.album_year.empty()) {
+                if (!cd_sub.empty()) cd_sub += " · ";
+                cd_sub += p.rip.album_year;
+            }
+            if (p.rip.disc_number > 0) {
+                if (!cd_sub.empty()) cd_sub += " · ";
+                cd_sub += "CD " + std::to_string(p.rip.disc_number);
+                if (p.rip.disc_total > 1) cd_sub += "/" + std::to_string(p.rip.disc_total);
+            }
+        }
         header(r, f, 480,
                p.album_title.empty() ? "Álbum desconocido" : p.album_title,
-               (p.error_message.empty() || p.state != "error") ? p.album_artist : p.error_message);
+               cd_sub);
         int n = (int)p.tracks.size();
         int cur_idx = 0;
         for (int i = 0; i < n; i++) {
@@ -2420,6 +2515,12 @@ static void draw_player(SDL_Renderer* r, const UiFonts& f, const PlayerData& p, 
         if (g_lyrics_cache.word_synced) {
             fill(r, 240, 48, 64, 20, lerp_color(g_theme_cur.bg_deep, g_theme_cur.accent, 0.45f));
             text(r, f.body, "SYNC", g_theme_cur.accent_soft, 272, 49, 60, false, true, 240);
+        }
+        {
+            SDL_Color hint_col = lerp_color(UI_INK, UI_PAPER, 0.35f);
+            text(r, f.small, "Doble toque: traducir", hint_col, 16, 104, 288);
+            text(r, f.small, "Mantén un verso: editar", hint_col, 16, 128, 288);
+            text(r, f.small, "Desliza: tamaño", hint_col, 16, 152, 288);
         }
         text(r, f.body, p.album_artist, lerp_color(UI_INK, UI_PAPER, 0.3f), 16, 246, 288);
         fill(r, 16, 280, 288, 8, UI_LINE);
@@ -2628,6 +2729,7 @@ static void draw_rip(SDL_Renderer* r, const UiFonts& f, const PlayerData& p,
         text(r, f.body, title, fg, is_cur ? 548 : 528, y + 14, is_cur ? 176 : 196);
         std::string mark = active ? std::to_string((int)rd.track_pct) + " %" : st == "error" ? "Error"
                          : st == "verified" ? "AR OK"
+                         : st == "mismatch" ? "AR !"
                          : (st == "done" || i < rd.completed_tracks) ? "Lista" : "";
         text(r, f.body, mark, fg, 784, y + 14, 0, true);
         if (!locked) g_hits.push_back({{480, y, 320, 48}, A_TRACK, track_num});
@@ -2702,7 +2804,12 @@ static void draw_rip_modal(SDL_Renderer* r, const UiFonts& f, const PlayerData& 
             if (p.tracks.size() > 2) tr_summary += "…";
         }
 
-        mrow(card.y + 84,  "Álbum",        p.album_title);
+        std::string alb_row = p.album_title.empty() ? "Sin definir" : p.album_title;
+        if (p.rip.disc_number > 0) {
+            alb_row += " · CD " + std::to_string(p.rip.disc_number);
+            if (p.rip.disc_total > 0) alb_row += "/" + std::to_string(p.rip.disc_total);
+        }
+        mrow(card.y + 84,  "Álbum",        alb_row);
         mrow(card.y + 132, "Artista",      p.album_artist);
         mrow(card.y + 180, "Año / Género", yg);
         mrow(card.y + 228, "Pistas",       tr_summary);
@@ -2736,6 +2843,83 @@ static void draw_rip_modal(SDL_Renderer* r, const UiFonts& f, const PlayerData& 
         button(r, f.head, {card.x + 330, card.y + 272, 330, 64}, "Empezar ya", A_MODAL_START_RIP, acc, UI_WHITE, now);
         fill(r, card.x + 330, card.y + 272, 1, 64, UI_LINE);
     }
+}
+
+static std::string tr_editor_url_from(const PlayerData& p) {
+    if (!g_tr_edit.editor_url.empty()) return g_tr_edit.editor_url;
+    if (!p.rip.editor_url.empty()) {
+        std::string u = p.rip.editor_url;
+        size_t pos = u.rfind("/rip.html");
+        if (pos != std::string::npos) {
+            u.replace(pos, 9, "/tr.html");
+            return u;
+        }
+    }
+    return "http://192.168.0.212:8000/tr.html";
+}
+
+static void draw_tr_modal(SDL_Renderer* r, const UiFonts& f, const PlayerData& p, Uint32 now) {
+    if (g_tr_modal == TR_MODAL_NONE) return;
+    g_hits.clear();
+
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+    fill(r, 0, 0, 800, 480, {0x0E, 0x10, 0x15, 200});
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_NONE);
+
+    const SDL_Color acc = g_theme_cur.accent;
+    const SDL_Color muted = lerp_color(UI_INK, UI_PAPER, 0.35f);
+    SDL_Rect card{60, 44, 680, 392};
+    fill(r, card.x, card.y, card.w, card.h, UI_PAPER);
+    fill(r, card.x, card.y, card.w, 6, acc);
+
+    text(r, f.title, "Editar traducción", UI_INK, card.x + 32, card.y + 22, 616);
+    fill(r, card.x + 32, card.y + 68, card.w - 64, 1, UI_LINE);
+
+    text(r, f.small, "Verso original", muted, card.x + 32, card.y + 80, 616);
+    text(r, f.head, g_tr_edit.line_text.empty() ? "—" : g_tr_edit.line_text, UI_INK, card.x + 32, card.y + 100, 616);
+    if (!g_tr_edit.romaji.empty()) {
+        text(r, f.small, g_tr_edit.romaji, muted, card.x + 32, card.y + 128, 616);
+    }
+    fill(r, card.x + 32, card.y + 154, card.w - 64, 1, UI_LINE);
+
+    text(r, f.small, "Traducción actual", muted, card.x + 32, card.y + 164, 616);
+    bool has_tr = !g_tr_edit.current_translation.empty();
+    if (!has_tr) {
+        text(r, f.body, "Sin traducción", muted, card.x + 32, card.y + 186, 616);
+    } else {
+        std::vector<WrappedLine> tr_lines;
+        int tr_h = 20;
+        wrap_utf8_lines(f.body, g_tr_edit.current_translation, 616, tr_lines, &tr_h);
+        int step = std::max(20, tr_h + 2);
+        if (tr_lines.size() <= 1) {
+            text(r, f.body, g_tr_edit.current_translation, UI_INK, card.x + 32, card.y + 186, 616);
+        } else {
+            text(r, f.body, tr_lines[0].text, UI_INK, card.x + 32, card.y + 182, 616);
+            std::string rest = g_tr_edit.current_translation.substr(tr_lines[0].byte_end);
+            while (!rest.empty() && (rest.front() == ' ' || rest.front() == '\t')) rest.erase(rest.begin());
+            text(r, f.body, rest, UI_INK, card.x + 32, card.y + 182 + step, 616);
+        }
+    }
+
+    std::string url = tr_editor_url_from(p);
+    fill(r, card.x + 32, card.y + 236, card.w - 64, 54, UI_INK);
+    int uw = measure_utf8(f.head, url);
+    if (uw <= card.w - 92) {
+        text(r, f.head, url, UI_WHITE, card.x + card.w / 2, card.y + 252, card.w - 84, false, true);
+    } else {
+        text(r, f.body, url, UI_WHITE, card.x + card.w / 2, card.y + 254, card.w - 84, false, true);
+    }
+    text(r, f.small, "Abre esta dirección para escribir tu traducción", muted,
+         card.x + card.w / 2, card.y + 299, 616, false, true);
+
+    int by = card.y + 328;
+    fill(r, card.x, by, card.w, 1, UI_LINE);
+    button(r, f.head, {card.x, by, 226, 64}, "Cerrar", A_TR_CLOSE, UI_PAPER, UI_INK, now);
+    button(r, f.head, {card.x + 226, by, 227, 64}, "Quitar",
+           has_tr ? A_TR_CLEAR : A_NONE, UI_PAPER, has_tr ? UI_INK : UI_LINE, now);
+    button(r, f.head, {card.x + 453, by, 227, 64}, "Retraducir", A_TR_RETRANSLATE, acc, UI_WHITE, now);
+    fill(r, card.x + 226, by, 1, 64, UI_LINE);
+    fill(r, card.x + 453, by, 1, 64, UI_LINE);
 }
 
 // --- HEADLESS PREVIEW COVER & MOCK DATA ---
@@ -2811,7 +2995,8 @@ enum PreviewKind {
     PREVIEW_RIP_MODAL2 = 5,
     PREVIEW_RIP_MODAL3 = 6,
     PREVIEW_LYRICS_ES = 7,
-    PREVIEW_LYRICS_LINE = 8
+    PREVIEW_LYRICS_LINE = 8,
+    PREVIEW_TR_MODAL = 9
 };
 
 struct PreviewOpts {
@@ -2979,9 +3164,40 @@ static int render_preview_bmp(const char* out_path, PreviewKind kind, const UiFo
         load_preview_romaji_lyrics(fake_now, g_show_translation, ws);
         draw_player(sr, ui_fonts, p, V_CD_LYRICS, cov_tex, nullptr, demo_t, fake_now, 0.016f);
         g_show_translation = false;
+    } else if (kind == PREVIEW_TR_MODAL) {
+        p.current_track = 6;
+        p.track_title = opts.long_title
+            ? "悲しみがとまらない — Edición Especial Remasterizada (Live at Budokan 1983)"
+            : "悲しみがとまらない";
+        p.track_duration = 263.0;
+        p.rip.active = false;
+        p.rip.rip_status = "idle";
+        g_show_translation = true;
+        load_preview_romaji_lyrics(fake_now, true, true);
+        draw_player(sr, ui_fonts, p, V_CD_LYRICS, cov_tex, nullptr, 21.8, fake_now, 0.016f);
+        g_tr_edit = TrEditState{};
+        g_tr_edit.line_index = 2;
+        if (opts.long_title) {
+            g_tr_edit.line_text = "都会はきらめく passion fruit — とても長い日本語の歌詞テスト行です";
+            g_tr_edit.romaji = "tokai wa kirameku passion fruit — totemo nagai nihongo no kashi tesuto gyou desu";
+            g_tr_edit.current_translation = "La ciudad brilla como fruta de la pasión en una noche de verano interminable que nunca parece acabar cuando caminamos junto al mar";
+        } else {
+            g_tr_edit.line_text = "都会はきらめく passion fruit";
+            g_tr_edit.romaji = "tokai wa kirameku passion fruit";
+            g_tr_edit.current_translation = "La ciudad brilla como fruta de la pasión";
+        }
+        g_tr_edit.editor_url = "http://192.168.0.212:8000/tr.html";
+        g_tr_modal = TR_MODAL_EDIT;
+        draw_tr_modal(sr, ui_fonts, p, fake_now);
+        g_tr_modal = TR_MODAL_NONE;
+        g_show_translation = false;
     } else if (kind == PREVIEW_RIP_MODAL1 || kind == PREVIEW_RIP_MODAL2 || kind == PREVIEW_RIP_MODAL3) {
         p.rip.active = false;
         p.rip.rip_status = "idle";
+        if (kind == PREVIEW_RIP_MODAL2) {
+            p.rip.disc_number = 2;
+            p.rip.disc_total = 2;
+        }
         draw_player(sr, ui_fonts, p, V_CD, cov_tex, nullptr, 152.0, fake_now, 0.016f);
         RipModal m = (kind == PREVIEW_RIP_MODAL1) ? RIP_MODAL_ASK_COPY
                    : (kind == PREVIEW_RIP_MODAL2) ? RIP_MODAL_ASK_META
@@ -3006,6 +3222,9 @@ static int render_preview_bmp(const char* out_path, PreviewKind kind, const UiFo
 }
 
 int main(int argc, char* argv[]) {
+    std::signal(SIGTERM, handle_stop_signal);
+    std::signal(SIGINT, handle_stop_signal);
+
     std::string preview_out;
     bool preview_mode = false;
     PreviewKind preview_kind = PREVIEW_RIP;
@@ -3053,6 +3272,10 @@ int main(int argc, char* argv[]) {
         } else if (arg == "--preview-rip-modal3" && i + 1 < argc) {
             preview_mode = true;
             preview_kind = PREVIEW_RIP_MODAL3;
+            preview_out = argv[++i];
+        } else if (arg == "--preview-tr-modal" && i + 1 < argc) {
+            preview_mode = true;
+            preview_kind = PREVIEW_TR_MODAL;
             preview_out = argv[++i];
         }
     }
@@ -3182,22 +3405,66 @@ int main(int argc, char* argv[]) {
         return rc;
     }
 
-    SDL_DisplayMode dm;
-    int screen_w = 800;
-    int screen_h = 480;
-    if (SDL_GetCurrentDisplayMode(0, &dm) == 0 && dm.w > 0 && dm.h > 0) {
-        screen_w = dm.w;
-        screen_h = dm.h;
+    constexpr int screen_w = 800;
+    constexpr int screen_h = 480;
+    SDL_DisplayMode cur_dm{};
+    bool has_cur_dm = (SDL_GetCurrentDisplayMode(0, &cur_dm) == 0 && cur_dm.w > 0 && cur_dm.h > 0);
+    SDL_DisplayMode target_mode{};
+    bool found_exact_mode = false;
+    int num_modes = SDL_GetNumDisplayModes(0);
+    for (int i = 0; i < num_modes; i++) {
+        SDL_DisplayMode cand{};
+        if (SDL_GetDisplayMode(0, i, &cand) == 0 && cand.w == screen_w && cand.h == screen_h) {
+            if (!found_exact_mode || cand.refresh_rate > target_mode.refresh_rate) {
+                target_mode = cand;
+                found_exact_mode = true;
+            }
+        }
     }
+    std::cerr << "[Display] Initial mode: "
+              << (has_cur_dm ? cur_dm.w : 0) << "x" << (has_cur_dm ? cur_dm.h : 0)
+              << "@" << (has_cur_dm ? cur_dm.refresh_rate : 0) << "Hz"
+              << " | modes=" << num_modes
+              << " | found_800x480=" << (found_exact_mode ? 1 : 0)
+              << std::endl;
+
+    int win_w = found_exact_mode ? screen_w : (has_cur_dm ? cur_dm.w : screen_w);
+    int win_h = found_exact_mode ? screen_h : (has_cur_dm ? cur_dm.h : screen_h);
+
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
 
     SDL_Window* window = SDL_CreateWindow(
         "RPi CD Player Panel",
         SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
-        screen_w, screen_h,
-        SDL_WINDOW_FULLSCREEN | SDL_WINDOW_SHOWN
+        win_w, win_h,
+        SDL_WINDOW_FULLSCREEN | SDL_WINDOW_SHOWN | SDL_WINDOW_OPENGL
     );
     if (!window) {
-        window = SDL_CreateWindow("RPi CD Player Panel", 0, 0, screen_w, screen_h, SDL_WINDOW_SHOWN);
+        window = SDL_CreateWindow(
+            "RPi CD Player Panel",
+            SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
+            win_w, win_h,
+            SDL_WINDOW_FULLSCREEN | SDL_WINDOW_SHOWN
+        );
+    }
+    if (!window) {
+        window = SDL_CreateWindow("RPi CD Player Panel", 0, 0, win_w, win_h, SDL_WINDOW_SHOWN);
+    }
+
+    if (window && found_exact_mode) {
+        if (SDL_SetWindowDisplayMode(window, &target_mode) != 0) {
+            std::cerr << "[Display] SDL_SetWindowDisplayMode warning: " << SDL_GetError() << std::endl;
+        }
+        SDL_DisplayMode active_dm{};
+        if (SDL_GetCurrentDisplayMode(0, &active_dm) == 0 &&
+            (active_dm.w != screen_w || active_dm.h != screen_h)) {
+            SDL_SetWindowFullscreen(window, 0);
+            SDL_SetWindowSize(window, screen_w, screen_h);
+            SDL_SetWindowDisplayMode(window, &target_mode);
+            SDL_SetWindowFullscreen(window, SDL_WINDOW_FULLSCREEN);
+        }
     }
 
     SDL_ShowCursor(SDL_DISABLE);
@@ -3208,6 +3475,23 @@ int main(int argc, char* argv[]) {
     );
     if (!renderer) {
         renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
+    }
+
+    int out_w = screen_w;
+    int out_h = screen_h;
+    if (renderer) {
+        SDL_GetRendererOutputSize(renderer, &out_w, &out_h);
+    }
+    SDL_DisplayMode final_dm{};
+    bool has_final_dm = (SDL_GetCurrentDisplayMode(0, &final_dm) == 0);
+    std::cerr << "[Display] Active mode: "
+              << (has_final_dm ? final_dm.w : 0) << "x" << (has_final_dm ? final_dm.h : 0)
+              << "@" << (has_final_dm ? final_dm.refresh_rate : 0) << "Hz"
+              << " | renderer output: " << out_w << "x" << out_h
+              << " (found_800x480=" << (found_exact_mode ? 1 : 0) << ")"
+              << std::endl;
+    if (renderer && (out_w != screen_w || out_h != screen_h)) {
+        SDL_RenderSetLogicalSize(renderer, screen_w, screen_h);
     }
 
     SDL_Texture* loading_disc_tex = create_loading_disc_tex(renderer);
@@ -3256,6 +3540,10 @@ int main(int argc, char* argv[]) {
     Uint32 prev_tick = SDL_GetTicks();
     SDL_Event ev;
     while (g_running) {
+        if (g_sig_stop) {
+            g_running = false;
+            break;
+        }
         Uint32 now = SDL_GetTicks();
         float dt = std::clamp((now - prev_tick) / 1000.0f, 0.001f, 0.1f);
         prev_tick = now;
@@ -3271,8 +3559,32 @@ int main(int argc, char* argv[]) {
                 g_rip_details = false;
                 g_play_hold_active = false;
                 g_play_hold_triggered = false;
-                if (next != SCREEN_PLAYER) g_rip_modal = RIP_MODAL_NONE;
+                g_lyric_hold_active = false;
+                g_lyric_hold_triggered = false;
+                g_lyric_hold_idx = -1;
+                if (next != SCREEN_PLAYER) {
+                    g_rip_modal = RIP_MODAL_NONE;
+                    g_tr_modal = TR_MODAL_NONE;
+                }
             }
+        };
+
+        auto open_tr_edit_for_idx = [&](int idx, const PlayerData& cur) {
+            if (idx < 0 || idx >= (int)g_lyrics_cache.lines.size()) return;
+            const LyricLine& ln = g_lyrics_cache.lines[idx];
+            g_tr_edit = TrEditState{};
+            g_tr_edit.song_key = (cur.bluetooth_active ? "bt|" : "cd|") + cur.album_title + "|" + cur.track_title + "|" + std::to_string(cur.current_track);
+            g_tr_edit.line_index = idx;
+            g_tr_edit.line_text = ln.full_text;
+            g_tr_edit.romaji = ln.romaji;
+            g_tr_edit.initial_translation = ln.translation;
+            g_tr_edit.current_translation = ln.translation;
+            g_tr_edit.editor_url = "";
+            g_tr_edit.editor_url = tr_editor_url_from(cur);
+            g_tr_modal = TR_MODAL_EDIT;
+            queue_action("/api/lyrics/edit/prepare",
+                         "{\"line_index\": " + std::to_string(idx) +
+                         ", \"line_text\": \"" + json_escape(ln.full_text) + "\"}");
         };
 
         auto trigger_translation_if_needed = [&](const std::string& song_key, double elapsed_s) {
@@ -3308,10 +3620,24 @@ int main(int argc, char* argv[]) {
                 g_running = false;
             } else if (ev.type == SDL_KEYDOWN) {
                 if (ev.key.keysym.sym == SDLK_ESCAPE) {
-                    if (g_rip_modal != RIP_MODAL_NONE) {
+                    if (g_tr_modal != TR_MODAL_NONE) {
+                        g_tr_modal = TR_MODAL_NONE;
+                    } else if (g_rip_modal != RIP_MODAL_NONE) {
                         g_rip_modal = RIP_MODAL_NONE;
                     } else {
                         g_running = false;
+                    }
+                } else if (ev.key.keysym.sym == SDLK_e) {
+                    if (g_current_screen == SCREEN_PLAYER && (view == V_CD_LYRICS || view == V_BT_LYRICS) &&
+                        g_tr_modal == TR_MODAL_NONE && g_rip_modal == RIP_MODAL_NONE &&
+                        !g_lyrics_cache.lines.empty()) {
+                        PlayerData cur;
+                        {
+                            std::lock_guard<std::mutex> lk(g_state_mutex);
+                            cur = g_player;
+                        }
+                        int idx = std::clamp(g_lyric_last_cur, 0, (int)g_lyrics_cache.lines.size() - 1);
+                        open_tr_edit_for_idx(idx, cur);
                     }
                 } else if (ev.key.keysym.sym == SDLK_q) {
                     g_running = false;
@@ -3386,6 +3712,41 @@ int main(int argc, char* argv[]) {
                 touch_is_down = true;
                 g_play_hold_active = false;
                 g_play_hold_triggered = false;
+                g_lyric_hold_active = false;
+                g_lyric_hold_triggered = false;
+                g_lyric_hold_idx = -1;
+
+                if (g_tr_modal != TR_MODAL_NONE) {
+                    SDL_Point pt{touch_x, touch_y};
+                    for (auto it = g_hits.rbegin(); it != g_hits.rend(); ++it) {
+                        if (!SDL_PointInRect(&pt, &it->r)) continue;
+                        Act act = it->a;
+                        if (act == A_NONE) break;
+                        g_pressed_act = act;
+                        g_pressed_until = now + 160;
+                        if (act == A_TR_CLOSE) {
+                            g_tr_modal = TR_MODAL_NONE;
+                        } else if (act == A_TR_CLEAR) {
+                            queue_action("/api/lyrics/override",
+                                         "{\"line_text\": \"" + json_escape(g_tr_edit.line_text) +
+                                         "\", \"translation\": \"\"}");
+                            g_tr_modal = TR_MODAL_NONE;
+                            g_lyric_toast_text = "Traducción quitada";
+                            g_lyric_toast_until = now + 1800;
+                        } else if (act == A_TR_RETRANSLATE) {
+                            queue_action("/api/lyrics/retranslate_line",
+                                         "{\"line_index\": " + std::to_string(g_tr_edit.line_index) +
+                                         ", \"line_text\": \"" + json_escape(g_tr_edit.line_text) + "\"}");
+                            g_tr_modal = TR_MODAL_NONE;
+                            g_lyric_toast_text = "Retraduciendo verso…";
+                            g_lyric_toast_until = now + 2600;
+                        }
+                        break;
+                    }
+                    touch_is_down = false;
+                    last_touch_action_time = now;
+                    continue;
+                }
 
                 if (g_rip_modal != RIP_MODAL_NONE) {
                     SDL_Point pt{touch_x, touch_y};
@@ -3425,6 +3786,18 @@ int main(int argc, char* argv[]) {
                                 g_play_hold_active = true;
                                 g_play_hold_start = now;
                                 g_play_hold_rect = it->r;
+                                break;
+                            }
+                        }
+                    }
+                    if (!g_play_hold_active && (view == V_CD_LYRICS || view == V_BT_LYRICS) &&
+                        !g_lyrics_cache.loading && !g_lyrics_cache.lines.empty()) {
+                        SDL_Point pt{touch_x, touch_y};
+                        for (auto it = g_lyric_verse_hits.rbegin(); it != g_lyric_verse_hits.rend(); ++it) {
+                            if (SDL_PointInRect(&pt, &it->r)) {
+                                g_lyric_hold_active = true;
+                                g_lyric_hold_start = now;
+                                g_lyric_hold_idx = it->idx;
                                 break;
                             }
                         }
@@ -3486,6 +3859,10 @@ int main(int argc, char* argv[]) {
                 if (g_play_hold_active && (std::abs(move_x - touch_down_x) > 30 || std::abs(move_y - touch_down_y) > 30)) {
                     g_play_hold_active = false;
                 }
+                if (g_lyric_hold_active && (std::abs(move_x - touch_down_x) > 24 || std::abs(move_y - touch_down_y) > 24)) {
+                    g_lyric_hold_active = false;
+                    g_lyric_hold_idx = -1;
+                }
                 if (g_current_screen == SCREEN_VOLUME) {
                     if (g_dragging_vol_l) {
                         double frac = std::clamp(1.0 - (double)(move_y - VOL_Y) / VOL_H, 0.0, 1.0);
@@ -3523,6 +3900,14 @@ int main(int argc, char* argv[]) {
                 g_play_hold_active = false;
                 if (g_play_hold_triggered) {
                     g_play_hold_triggered = false;
+                    touch_is_down = false;
+                    last_touch_action_time = now;
+                    continue;
+                }
+                g_lyric_hold_active = false;
+                g_lyric_hold_idx = -1;
+                if (g_lyric_hold_triggered) {
+                    g_lyric_hold_triggered = false;
                     touch_is_down = false;
                     last_touch_action_time = now;
                     continue;
@@ -3631,7 +4016,7 @@ int main(int argc, char* argv[]) {
                             } else if (act == A_NEXT) {
                                 if (!cur.rip.active) queue_action("/api/next");
                             } else if (act == A_PLAY) {
-                                queue_action(cur.state == "playing" ? "/api/pause" : cur.state == "paused" ? "/api/resume" : "/api/play");
+                                queue_action((cur.state == "playing" || cur.state == "starting") ? "/api/pause" : cur.state == "paused" ? "/api/resume" : "/api/play");
                             } else if (act == A_TRACK) {
                                 if (!cur.rip.active) queue_action("/api/play", "{\"track\": " + std::to_string(it->arg) + "}");
                             } else if (act == A_RIP_CANCEL) {
@@ -3710,6 +4095,9 @@ int main(int argc, char* argv[]) {
                                 std::lock_guard<std::mutex> lk(g_state_mutex);
                                 g_player.pc_audio_active = !on;
                                 g_player.bluetooth_active = false;
+                                if (on) {
+                                    g_player.state = g_player.tracks.empty() ? "no_disc" : "idle";
+                                }
                                 queue_action(on ? "/api/pc_audio/disable" : "/api/pc_audio/enable");
                             } else if (act == A_PREV) {
                                 if (!bt && cur.rip.active) break;
@@ -3719,7 +4107,7 @@ int main(int argc, char* argv[]) {
                                 queue_action(bt ? "/api/bluetooth/next" : "/api/next");
                             } else if (act == A_PLAY) {
                                 if (bt) queue_action("/api/bluetooth/play_pause");
-                                else queue_action(cur.state == "playing" ? "/api/pause" :
+                                else queue_action((cur.state == "playing" || cur.state == "starting") ? "/api/pause" :
                                                   cur.state == "paused"  ? "/api/resume" : "/api/play");
                             } else if (act == A_EJECT) {
                                 g_eject_feedback_until = now + 1500;
@@ -3885,6 +4273,51 @@ int main(int argc, char* argv[]) {
             g_rip_modal = RIP_MODAL_NONE;
         }
 
+        if (g_lyric_hold_active && !g_lyric_hold_triggered) {
+            bool valid_view = (g_current_screen == SCREEN_PLAYER && (view == V_CD_LYRICS || view == V_BT_LYRICS));
+            bool valid_idx = (g_lyric_hold_idx >= 0 && g_lyric_hold_idx < (int)g_lyrics_cache.lines.size());
+            if (!valid_view || !valid_idx || g_rip_modal != RIP_MODAL_NONE || g_lyrics_cache.loading) {
+                g_lyric_hold_active = false;
+                g_lyric_hold_idx = -1;
+            } else if (now - g_lyric_hold_start >= LYRIC_HOLD_MS) {
+                g_lyric_hold_triggered = true;
+                g_lyric_hold_active = false;
+                touch_is_down = false;
+                g_last_lyrics_tap_time = 0;
+                open_tr_edit_for_idx(g_lyric_hold_idx, state_snap);
+                g_lyric_hold_idx = -1;
+            }
+        }
+        if (g_tr_modal != TR_MODAL_NONE) {
+            std::string sk = (state_snap.bluetooth_active ? "bt|" : "cd|") + state_snap.album_title + "|" + state_snap.track_title + "|" + std::to_string(state_snap.current_track);
+            if (g_current_screen != SCREEN_PLAYER || (view != V_CD_LYRICS && view != V_BT_LYRICS) ||
+                sk != g_tr_edit.song_key || g_lyrics_cache.loading || g_lyrics_cache.lines.empty()) {
+                g_tr_modal = TR_MODAL_NONE;
+            } else {
+                refresh_lyrics_file(now);
+                int match_idx = -1;
+                if (g_tr_edit.line_index >= 0 && g_tr_edit.line_index < (int)g_lyrics_cache.lines.size() &&
+                    g_lyrics_cache.lines[g_tr_edit.line_index].full_text == g_tr_edit.line_text) {
+                    match_idx = g_tr_edit.line_index;
+                } else {
+                    for (size_t i = 0; i < g_lyrics_cache.lines.size(); i++) {
+                        if (g_lyrics_cache.lines[i].full_text == g_tr_edit.line_text) {
+                            match_idx = (int)i;
+                            break;
+                        }
+                    }
+                }
+                if (match_idx >= 0) {
+                    const std::string& cur_tr = g_lyrics_cache.lines[match_idx].translation;
+                    if (cur_tr != g_tr_edit.initial_translation) {
+                        g_tr_modal = TR_MODAL_NONE;
+                        g_lyric_toast_text = "Traducción actualizada";
+                        g_lyric_toast_until = now + 2200;
+                    }
+                }
+            }
+        }
+
         if (state_snap.rip.active && !prev_rip_active) {
             g_rip_modal = RIP_MODAL_NONE;
             if (g_current_screen != SCREEN_RIP && can_open_rip(state_snap)) {
@@ -4005,6 +4438,9 @@ int main(int argc, char* argv[]) {
             if (g_rip_modal != RIP_MODAL_NONE) {
                 draw_rip_modal(renderer, ui_fonts, p, g_rip_modal, now);
             }
+            if (g_tr_modal != TR_MODAL_NONE) {
+                draw_tr_modal(renderer, ui_fonts, p, now);
+            }
             SDL_RenderSetViewport(renderer, nullptr);
 
             if (t < 1.0f) {
@@ -4022,14 +4458,14 @@ int main(int argc, char* argv[]) {
         Uint32 target_time = 100;
         if (state_snap.bluetooth_active) {
             bool bt_fast = (now - view_since < 350) || screen_sliding || color_animating ||
-                           (std::fabs(g_lyric_scroll_px) > 0.5f) || (now < g_pressed_until) ||
-                           (now < g_lyric_toast_until) ||
+                           (std::fabs(g_lyric_scroll_px) > 0.5f) || g_lyric_hold_active ||
+                           (now < g_pressed_until) || (now < g_lyric_toast_until) ||
                            (in_lyrics_playing && g_lyrics_cache.word_synced);
             target_time = bt_fast ? 40 : (in_lyrics_playing ? 66 : 100);
         } else {
             bool animating = (now - view_since < 350) || screen_sliding || color_animating ||
                              (std::fabs(g_lyric_scroll_px) > 0.5f) || g_play_hold_active ||
-                             (now < g_lyric_toast_until) ||
+                             g_lyric_hold_active || (now < g_lyric_toast_until) ||
                              (view == V_LOADING) || (in_lyrics_playing && g_lyrics_cache.word_synced) ||
                              (now < g_pressed_until);
             bool active_eq = is_playing || (view == V_PC);

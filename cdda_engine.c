@@ -605,7 +605,7 @@ static int open_cd_device_with_fallback(const char* preferred_path) {
     ADD_CANDIDATE("/dev/sr3");
     ADD_CANDIDATE("/dev/cdrom");
 
-    for (int retry = 0; retry < 15; retry++) {
+    for (int retry = 0; retry < 40; retry++) {
         bool any_spinning_up = false;
         for (int i = 0; i < n_candidates; i++) {
             int fd = open(candidates[i], O_RDONLY | O_NONBLOCK);
@@ -928,8 +928,8 @@ static void* player_thread_func(void* arg) {
     fflush(stderr);
 
     pthread_mutex_lock(&g_engine.state_mutex);
-    g_engine.state = 1; // Playing
     g_engine.active_pcm = pcm;
+    g_engine.state = g_engine.pause_requested ? 2 : 1;
     pthread_mutex_unlock(&g_engine.state_mutex);
 
     #define CHUNK_FRAMES 1024
@@ -1084,7 +1084,7 @@ static void* player_thread_func(void* arg) {
     snd_pcm_close(pcm);
 
     pthread_mutex_lock(&g_engine.state_mutex);
-    if (!g_engine.stop_requested && g_engine.state == 1) {
+    if (!g_engine.stop_requested && (g_engine.state == 1 || g_engine.state == 2 || g_engine.state == 3)) {
         g_engine.state = 0; // idle (disc completed)
     }
     pthread_mutex_unlock(&g_engine.state_mutex);
@@ -1321,7 +1321,7 @@ int cdda_play_and_rip(int track, double seek_sec, const char* alsa_device) {
 
 int cdda_pause(void) {
     pthread_mutex_lock(&g_engine.state_mutex);
-    if (g_engine.state == 1) {
+    if (g_engine.state == 1 || g_engine.state == 3) {
         g_engine.pause_requested = true;
         g_engine.state = 2; // Paused
     }

@@ -103,11 +103,90 @@ extern "C" {
     pub fn cdda_close();
 }
 
+/// Decodes raw CD-TEXT bytes as UTF-8 when valid (preserving Japanese/UTF-8),
+/// falling back to Windows-1252 / ISO-8859-1 (IEC 61866 charset `0x00`) so
+/// accented Latin titles such as `Cómo` never turn into U+FFFD.
+pub fn decode_cdtext_bytes(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        let ch = match b {
+            0x80 => '\u{20AC}',
+            0x82 => '\u{201A}',
+            0x83 => '\u{0192}',
+            0x84 => '\u{201E}',
+            0x85 => '\u{2026}',
+            0x86 => '\u{2020}',
+            0x87 => '\u{2021}',
+            0x88 => '\u{02C6}',
+            0x89 => '\u{2030}',
+            0x8A => '\u{0160}',
+            0x8B => '\u{2039}',
+            0x8C => '\u{0152}',
+            0x8E => '\u{017D}',
+            0x91 => '\u{2018}',
+            0x92 => '\u{2019}',
+            0x93 => '\u{201C}',
+            0x94 => '\u{201D}',
+            0x95 => '\u{2022}',
+            0x96 => '\u{2013}',
+            0x97 => '\u{2014}',
+            0x98 => '\u{02DC}',
+            0x99 => '\u{2122}',
+            0x9A => '\u{0161}',
+            0x9B => '\u{203A}',
+            0x9C => '\u{0153}',
+            0x9E => '\u{017E}',
+            0x9F => '\u{0178}',
+            _ => char::from(b),
+        };
+        out.push(ch);
+    }
+    out
+}
+
 pub fn c_char_to_string(buf: &[c_char]) -> String {
     let bytes: Vec<u8> = buf
         .iter()
         .take_while(|&&c| c != 0)
         .map(|&c| c as u8)
         .collect();
-    String::from_utf8_lossy(&bytes).trim().to_string()
+    decode_cdtext_bytes(&bytes).trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_cdtext_handles_latin1_cp1252_and_utf8() {
+        assert_eq!(
+            decode_cdtext_bytes(b"C\xf3mo no te voy a querer"),
+            "Cómo no te voy a querer"
+        );
+        assert_eq!(
+            decode_cdtext_bytes(b"\xa1Ni\xf1o, \xbfqu\xe9 \xe1rbol \xed\xf3\xfa\xfc?"),
+            "¡Niño, ¿qué árbol íóúü?"
+        );
+        assert_eq!(
+            decode_cdtext_bytes(b"Don\x92t stop\x85"),
+            "Don\u{2019}t stop\u{2026}"
+        );
+        assert_eq!(
+            decode_cdtext_bytes("悲しみがとまらない".as_bytes()),
+            "悲しみがとまらない"
+        );
+    }
+
+    #[test]
+    fn c_char_to_string_stops_at_nul_and_trims() {
+        let mut buf: [c_char; 32] = [0; 32];
+        let raw = b"  C\xf3mo  \0ignored";
+        for (i, &b) in raw.iter().enumerate() {
+            buf[i] = b as c_char;
+        }
+        assert_eq!(c_char_to_string(&buf), "Cómo");
+    }
 }

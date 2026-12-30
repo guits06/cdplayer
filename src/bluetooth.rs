@@ -3,7 +3,7 @@ use crate::hardware::{
     sync_external_volume,
 };
 use crate::lyrics::LyricsManager;
-use crate::playback::stop_playback_unsafe;
+use crate::playback::{audio_op_lock, stop_playback_inner};
 use crate::state::PlayerState;
 use std::collections::HashMap;
 use std::path::Path;
@@ -230,13 +230,14 @@ impl BluetoothController {
             return;
         }
 
-        stop_playback_unsafe(self.state_ref.clone()).await;
-        self.lyrics.clear().await;
+        let op_guard = audio_op_lock().lock().await;
+        stop_playback_inner(self.state_ref.clone()).await;
         {
             let mut s = self.state_ref.write().await;
             s.pc_audio_active = false;
             s.pc_session_connected = false;
             s.pc_client_label.clear();
+            s.pc_status_label.clear();
             s.bluetooth_active = true;
             s.state = "bluetooth".to_string();
             s.bt_mode = "music".to_string();
@@ -245,6 +246,9 @@ impl BluetoothController {
             s.bt_clock.reset(Instant::now());
             s.error_message.clear();
         }
+        self.start_aplay().await;
+        drop(op_guard);
+        self.lyrics.clear().await;
 
         let _ = tokio::process::Command::new("bluetoothctl")
             .args(["power", "on"])
@@ -266,8 +270,6 @@ impl BluetoothController {
             set_adapter_properties(&conn, true, true).await;
         }
 
-        self.start_aplay().await;
-
         let sr = self.state_ref.clone();
         let ar = self.autoplay_running.clone();
         tokio::spawn(async move {
@@ -280,6 +282,11 @@ impl BluetoothController {
     }
 
     pub async fn disable(&self) {
+        let _op = audio_op_lock().lock().await;
+        self.disable_inner().await;
+    }
+
+    pub async fn disable_inner(&self) {
         self.stop_aplay().await;
 
         let was_active = {
@@ -300,7 +307,11 @@ impl BluetoothController {
                 s.bt_cover_url.clear();
             }
             if s.state == "bluetooth" {
-                s.state = "idle".to_string();
+                s.state = if s.tracks.is_empty() {
+                    "no_disc".to_string()
+                } else {
+                    "idle".to_string()
+                };
             }
             active
         };

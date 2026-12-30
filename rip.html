@@ -332,9 +332,17 @@
             <label for="albumGenre">Género</label>
             <input id="albumGenre" type="text" placeholder="City Pop">
           </div>
+          <div>
+            <label for="discNumber">Nº de CD</label>
+            <input id="discNumber" type="number" min="1" max="99" placeholder="Opcional (ej. 1)" style="width:100%;padding:10px 12px;border:1px solid var(--line);background:#FAFBF9;color:var(--ink);font-size:0.95rem;">
+          </div>
+          <div>
+            <label for="discTotal">Total de CDs</label>
+            <input id="discTotal" type="number" min="1" max="99" placeholder="Opcional (ej. 2)" style="width:100%;padding:10px 12px;border:1px solid var(--line);background:#FAFBF9;color:var(--ink);font-size:0.95rem;">
+          </div>
           <div class="full">
-            <label>Carpeta destino en NFS</label>
-            <div id="destPreview" class="dest-preview">/srv/data500gb/CDRIP/Artista/Álbum/01.Canción.flac</div>
+            <label>Carpeta destino en NFS (formato Jellyfin · guarda cover.jpg en la raíz del álbum)</label>
+            <div id="destPreview" class="dest-preview">/srv/data500gb/CDRIP/Artista/Álbum/01 - Canción.flac</div>
           </div>
         </div>
       </div>
@@ -391,10 +399,13 @@
     function updateDestPreview() {
       const art = sanitize($("albumArtist").value, "Artista Desconocido");
       const alb = sanitize($("albumTitle").value, "Album Desconocido");
+      const dn = parseInt($("discNumber").value, 10) || 0;
+      const dt = parseInt($("discTotal").value, 10) || 0;
+      const discPart = (dn > 0 && !(dn === 1 && dt === 1)) ? `/Disc ${dn}` : "";
       const first = state.tracks[0];
       const num = first ? String(first.track).padStart(2, "0") : "01";
       const title = sanitize(first ? first.title : "Canción", "Pista 1");
-      $("destPreview").textContent = `/srv/data500gb/CDRIP/${art}/${alb}/${num}.${title}.flac`;
+      $("destPreview").textContent = `/srv/data500gb/CDRIP/${art}/${alb}${discPart}/${num} - ${title}.flac`;
     }
 
     function setCoverPreview(url) {
@@ -456,11 +467,15 @@
     }
 
     function collectPayload() {
+      const dn = Math.max(0, Math.min(99, parseInt($("discNumber").value, 10) || 0));
+      const dt = Math.max(0, Math.min(99, parseInt($("discTotal").value, 10) || 0));
       return {
         album_title: $("albumTitle").value.trim(),
         album_artist: $("albumArtist").value.trim(),
         album_year: $("albumYear").value.trim(),
         album_genre: $("albumGenre").value.trim(),
+        disc_number: dn,
+        disc_total: dt,
         cover_id: state.coverId,
         cover_url: $("coverUrl").value.trim() || state.coverUrl,
         tracks: state.tracks.map(t => ({
@@ -479,6 +494,8 @@
         $("albumArtist").value = d.album_artist || "";
         $("albumYear").value = d.album_year || "";
         $("albumGenre").value = d.album_genre || "";
+        $("discNumber").value = d.disc_number > 0 ? String(d.disc_number) : "";
+        $("discTotal").value = d.disc_total > 0 ? String(d.disc_total) : "";
         state.coverId = d.cover_id || "";
         state.coverUrl = d.cover_url || "";
         $("coverUrl").value = state.coverUrl.startsWith("http") ? state.coverUrl : "";
@@ -534,6 +551,8 @@
       $("albumArtist").value = item.artist || "";
       if (item.year) $("albumYear").value = item.year;
       if (item.genre) $("albumGenre").value = item.genre;
+      if (item.disc_number > 0) $("discNumber").value = String(item.disc_number);
+      if (item.disc_total > 0) $("discTotal").value = String(item.disc_total);
       if (item.cover_url) {
         state.coverId = "";
         state.coverUrl = item.cover_url;
@@ -623,6 +642,8 @@
     });
     $("albumTitle").addEventListener("input", updateDestPreview);
     $("albumArtist").addEventListener("input", updateDestPreview);
+    $("discNumber").addEventListener("input", updateDestPreview);
+    $("discTotal").addEventListener("input", updateDestPreview);
     $("searchBtn").addEventListener("click", () => doSearch(false));
     $("searchTocBtn").addEventListener("click", () => doSearch(true));
     $("searchQuery").addEventListener("keydown", e => { if (e.key === "Enter") doSearch(false); });

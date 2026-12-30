@@ -1,0 +1,8 @@
+[Plymouth Theme]
+Name=cdplayer
+Description=Arranque del cdplayer, estilo Contraportada
+ModuleName=script
+
+[script]
+ImageDir=/usr/share/plymouth/themes/cdplayer
+ScriptFile=/usr/share/plymouth/themes/cdplayer/cdplayer.script

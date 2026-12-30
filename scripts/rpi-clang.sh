@@ -13,6 +13,7 @@ done
 if [ "$is_compile" -eq 1 ]; then
   exec clang \
     --target=aarch64-linux-gnu \
+    -mcpu=cortex-a53 \
     --sysroot="$SYSROOT" \
     -isystem "$SYSROOT/usr/include/aarch64-linux-gnu" \
     "$@"

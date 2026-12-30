@@ -2,6 +2,8 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -9,6 +11,7 @@ use tokio::sync::RwLock;
 
 pub const LYRICS_LRC_PATH: &str = "/tmp/current_lyrics.lrc";
 const LYRICS_LRC_TMP_PATH: &str = "/tmp/current_lyrics.lrc.tmp";
+const DEFAULT_TR_OVERRIDES_PATH: &str = "lyrics_tr_overrides.json";
 const MAX_CACHE_ENTRIES: usize = 128;
 const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 const DEFAULT_CDPLAYER_API_URL: &str = "https://cdplayer-api.nasfurui.es";
@@ -16,6 +19,8 @@ const ROMANIZE_TIMEOUT: Duration = Duration::from_millis(3500);
 const TRANSLATE_TIMEOUT: Duration = Duration::from_secs(150);
 const TRANSLATE_CHUNK_SIZE: usize = 5;
 const TRANSLATE_CONTEXT_RADIUS: usize = 2;
+const OVERRIDE_OWNER_UID: u32 = 1000;
+const OVERRIDE_OWNER_GID: u32 = 1000;
 
 fn cdplayer_api_base_url() -> String {
     std::env::var("CDPLAYER_API_URL")
@@ -23,6 +28,48 @@ fn cdplayer_api_base_url() -> String {
         .map(|v| v.trim().trim_end_matches('/').to_string())
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| DEFAULT_CDPLAYER_API_URL.to_string())
+}
+
+fn tr_overrides_path() -> PathBuf {
+    std::env::var("CDPLAYER_TR_OVERRIDES_PATH")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_TR_OVERRIDES_PATH))
+}
+
+fn tr_override_key(song_key: &str, orig_line: &str) -> String {
+    format!("{}||{}", song_key, orig_line.trim())
+}
+
+fn load_tr_overrides(path: &PathBuf) -> HashMap<String, String> {
+    match fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str::<HashMap<String, String>>(&raw).unwrap_or_default(),
+        Err(_) => HashMap::new(),
+    }
+}
+
+fn save_tr_overrides(path: &PathBuf, map: &HashMap<String, String>) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+    let bytes = serde_json::to_vec_pretty(map)
+        .map_err(|e| format!("No se pudo serializar overrides: {e}"))?;
+    fs::write(&tmp, &bytes).map_err(|e| format!("No se pudo escribir {}: {e}", tmp.display()))?;
+    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644));
+    let _ = std::os::unix::fs::chown(&tmp, Some(OVERRIDE_OWNER_UID), Some(OVERRIDE_OWNER_GID));
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("No se pudo guardar {}: {e}", path.display())
+    })
+}
+
+fn detect_tr_editor_url() -> String {
+    crate::ripper::detect_local_editor_url().replace("/rip.html", "/tr.html")
 }
 
 #[derive(Serialize)]
@@ -56,6 +103,37 @@ struct TranslateRequest {
     title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     context_lines: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    force_refresh: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct TranslateOverrideRequest {
+    line: String,
+    translation: String,
+    source: &'static str,
+    target: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    artist: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LrcVerseEntry {
+    pub index: usize,
+    pub time: f64,
+    pub text: String,
+    pub romaji: String,
+    pub translation: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct LyricsEditDraft {
+    pub song_key: String,
+    pub line_index: usize,
+    pub line_text: String,
+    pub status: String,
 }
 
 #[derive(Deserialize)]
@@ -116,6 +194,9 @@ pub struct LyricsManager {
     current_key: RwLock<String>,
     current: RwLock<LyricsSnapshot>,
     cache: RwLock<HashMap<String, CachedLyrics>>,
+    overrides_path: PathBuf,
+    tr_overrides: RwLock<HashMap<String, String>>,
+    edit_draft: RwLock<Option<LyricsEditDraft>>,
 }
 
 #[derive(Deserialize)]
@@ -215,12 +296,18 @@ impl LyricsManager {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
+        let overrides_path = tr_overrides_path();
+        let initial_overrides = load_tr_overrides(&overrides_path);
+
         Self {
             client,
             generation: AtomicU64::new(0),
             current_key: RwLock::new(String::new()),
             current: RwLock::new(LyricsSnapshot::default()),
             cache: RwLock::new(HashMap::new()),
+            overrides_path,
+            tr_overrides: RwLock::new(initial_overrides),
+            edit_draft: RwLock::new(None),
         }
     }
 
@@ -237,6 +324,10 @@ impl LyricsManager {
         {
             let mut cur = self.current.write().await;
             *cur = LyricsSnapshot::default();
+        }
+        {
+            let mut draft = self.edit_draft.write().await;
+            *draft = None;
         }
         remove_lrc_file();
     }
@@ -261,6 +352,18 @@ impl LyricsManager {
         {
             let cur_key = self.current_key.read().await;
             if *cur_key == key {
+                let cur = self.current.read().await;
+                if cur.status == "ready" && !std::path::Path::new(LYRICS_LRC_PATH).exists() {
+                    let fetched = FetchedLyrics {
+                        source: cur.source.clone(),
+                        synced: cur.synced,
+                        word_synced: cur.word_synced,
+                        tr_status: cur.tr_status.clone(),
+                        line_count: cur.line_count,
+                        lrc: cur.lrc.clone(),
+                    };
+                    write_lrc_atomic(&format_lrc_file(&fetched));
+                }
                 return;
             }
         }
@@ -269,6 +372,10 @@ impl LyricsManager {
         {
             let mut cur_key = self.current_key.write().await;
             *cur_key = key.clone();
+        }
+        {
+            let mut draft = self.edit_draft.write().await;
+            *draft = None;
         }
 
         // Check in-memory cache first
@@ -464,6 +571,22 @@ impl LyricsManager {
         let mgr = Arc::clone(self);
         tokio::spawn(async move {
             let base_lrc = base_fetched.lrc.clone();
+            let prefix = format!("{}||", key);
+            let saved_for_song: HashMap<String, String> = {
+                let ov = mgr.tr_overrides.read().await;
+                ov.iter()
+                    .filter_map(|(k, v)| k.strip_prefix(&prefix).map(|line| (line.to_string(), v.clone())))
+                    .collect()
+            };
+
+            let mut tr_map: HashMap<String, String> = HashMap::new();
+            for (orig, val) in &saved_for_song {
+                let clean = sanitize_single_line_translation(val);
+                if !clean.is_empty() && !clean.eq_ignore_ascii_case(orig.trim()) {
+                    tr_map.insert(orig.clone(), clean);
+                }
+            }
+
             let mut unique_entries: Vec<(f64, String)> = Vec::new();
             let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
 
@@ -471,6 +594,9 @@ impl LyricsManager {
                 let Some(plain) = extract_lrc_plain_text(raw_line) else {
                     continue;
                 };
+                if saved_for_song.contains_key(plain.trim()) {
+                    continue;
+                }
                 if seen.insert(plain.clone()) {
                     let ts = extract_lrc_timestamp(raw_line).unwrap_or(0.0);
                     unique_entries.push((ts, plain));
@@ -479,16 +605,24 @@ impl LyricsManager {
 
             if unique_entries.is_empty() {
                 if mgr.generation.load(Ordering::SeqCst) == my_gen {
+                    let merged = if tr_map.is_empty() {
+                        base_lrc
+                    } else {
+                        apply_translation_map_to_lrc(&base_lrc, &tr_map)
+                    };
                     let mut final_f = base_fetched;
+                    final_f.lrc = merged.clone();
                     final_f.tr_status = "ready".to_string();
                     {
                         let mut cur = mgr.current.write().await;
+                        cur.lrc = merged.clone();
                         cur.tr_status = "ready".to_string();
                     }
                     {
                         let mut cache = mgr.cache.write().await;
                         if let Some(entry) = cache.get_mut(&key) {
                             if let Some(ref mut data) = entry.data {
+                                data.lrc = merged;
                                 data.tr_status = "ready".to_string();
                             }
                         }
@@ -517,7 +651,6 @@ impl LyricsManager {
                 build_translation_batches(&ordered, TRANSLATE_CHUNK_SIZE, TRANSLATE_CONTEXT_RADIUS);
 
             let url = format!("{}/api/translate", cdplayer_api_base_url());
-            let mut tr_map: HashMap<String, String> = HashMap::new();
             let mut chunks_ok: usize = 0;
             let total_batches = batches.len();
 
@@ -531,40 +664,86 @@ impl LyricsManager {
                 } else {
                     Some(ctx_lines)
                 };
-                let resp = match mgr
-                    .client
-                    .post(&url)
-                    .timeout(TRANSLATE_TIMEOUT)
-                    .json(&TranslateRequest {
-                        lines: lines.clone(),
-                        source: "auto",
-                        target: "es",
-                        artist: artist_ctx.clone(),
-                        title: title_ctx.clone(),
-                        context_lines,
-                    })
-                    .send()
-                    .await
-                {
-                    Ok(r) => r,
-                    Err(e) => {
-                        tracing::warn!("[Lyrics] Translate API error ({}): {}", url, e);
-                        continue;
+                let mut parsed_opt: Option<TranslateResponse> = None;
+                for attempt in 0..2 {
+                    if mgr.generation.load(Ordering::SeqCst) != my_gen {
+                        return;
                     }
-                };
-                if !resp.status().is_success() {
-                    tracing::warn!("[Lyrics] Translate API devolvió HTTP {}", resp.status());
-                    continue;
+                    let resp = match mgr
+                        .client
+                        .post(&url)
+                        .timeout(TRANSLATE_TIMEOUT)
+                        .json(&TranslateRequest {
+                            lines: lines.clone(),
+                            source: "auto",
+                            target: "es",
+                            artist: artist_ctx.clone(),
+                            title: title_ctx.clone(),
+                            context_lines: context_lines.clone(),
+                            force_refresh: None,
+                        })
+                        .send()
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(e) => {
+                            tracing::warn!(
+                                "[Lyrics] Translate API error (intento {}/2, {}): {}",
+                                attempt + 1,
+                                url,
+                                e
+                            );
+                            if attempt == 0 {
+                                tokio::time::sleep(Duration::from_secs(2)).await;
+                                continue;
+                            }
+                            break;
+                        }
+                    };
+                    if !resp.status().is_success() {
+                        let status = resp.status();
+                        let retryable = status.is_server_error()
+                            || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                            || status == reqwest::StatusCode::REQUEST_TIMEOUT;
+                        tracing::warn!(
+                            "[Lyrics] Translate API devolvió HTTP {} (intento {}/2)",
+                            status,
+                            attempt + 1
+                        );
+                        if retryable && attempt == 0 {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            continue;
+                        }
+                        break;
+                    }
+                    match resp.json::<TranslateResponse>().await {
+                        Ok(p) => {
+                            parsed_opt = Some(p);
+                            break;
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "[Lyrics] Respuesta inválida de Translate API (intento {}/2): {}",
+                                attempt + 1,
+                                e
+                            );
+                            if attempt == 0 {
+                                tokio::time::sleep(Duration::from_secs(2)).await;
+                                continue;
+                            }
+                            break;
+                        }
+                    }
                 }
-                let parsed: TranslateResponse = match resp.json().await {
-                    Ok(p) => p,
-                    Err(e) => {
-                        tracing::warn!("[Lyrics] Respuesta inválida de Translate API: {}", e);
-                        continue;
-                    }
+                let Some(parsed) = parsed_opt else {
+                    continue;
                 };
 
-                for (orig, tr) in lines.into_iter().zip(parsed.translations.into_iter()) {
+                let normalized_trs = normalize_llm_batch_translations(&lines, parsed.translations);
+                for (orig, tr) in lines.into_iter().zip(normalized_trs.into_iter()) {
+                    if saved_for_song.contains_key(orig.trim()) {
+                        continue;
+                    }
                     let t = tr.trim();
                     if !t.is_empty() && !t.eq_ignore_ascii_case(orig.trim()) {
                         tr_map.insert(orig, t.to_string());
@@ -608,7 +787,7 @@ impl LyricsManager {
             }
 
             let final_status = if chunks_ok > 0 { "ready" } else { "" };
-            let final_lrc = if chunks_ok > 0 {
+            let final_lrc = if chunks_ok > 0 || !tr_map.is_empty() {
                 apply_translation_map_to_lrc(&base_lrc, &tr_map)
             } else {
                 base_lrc
@@ -646,6 +825,493 @@ impl LyricsManager {
         });
 
         "translating"
+    }
+
+    pub async fn prepare_edit_line(
+        &self,
+        line_text: Option<&str>,
+        line_index: Option<usize>,
+    ) -> serde_json::Value {
+        let key = self.current_key.read().await.clone();
+        let snap = self.current.read().await.clone();
+        let entries = extract_lrc_entries(&snap.lrc);
+        let editor_url = detect_tr_editor_url();
+
+        if snap.status != "ready" || entries.is_empty() {
+            return serde_json::json!({
+                "status": "no_lyrics",
+                "song_key": key,
+                "artist": snap.artist,
+                "title": snap.title,
+                "line_index": 0,
+                "line_text": "",
+                "romaji": "",
+                "current_translation": "",
+                "has_override": false,
+                "editor_url": editor_url,
+                "lines": entries,
+            });
+        }
+
+        let target_idx = if let Some(idx) = line_index {
+            if idx < entries.len() {
+                idx
+            } else if let Some(txt) = line_text.map(str::trim).filter(|s| !s.is_empty()) {
+                entries
+                    .iter()
+                    .position(|e| e.text.trim() == txt)
+                    .unwrap_or(0)
+            } else {
+                0
+            }
+        } else if let Some(txt) = line_text.map(str::trim).filter(|s| !s.is_empty()) {
+            entries
+                .iter()
+                .position(|e| e.text.trim() == txt)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+
+        let chosen = &entries[target_idx];
+        let ov_key = tr_override_key(&key, &chosen.text);
+        let has_override = self.tr_overrides.read().await.contains_key(&ov_key);
+
+        {
+            let mut draft = self.edit_draft.write().await;
+            *draft = Some(LyricsEditDraft {
+                song_key: key.clone(),
+                line_index: chosen.index,
+                line_text: chosen.text.clone(),
+                status: "editing".to_string(),
+            });
+        }
+
+        serde_json::json!({
+            "status": "editing",
+            "song_key": key,
+            "artist": snap.artist,
+            "title": snap.title,
+            "line_index": chosen.index,
+            "line_text": chosen.text,
+            "romaji": chosen.romaji,
+            "current_translation": chosen.translation,
+            "has_override": has_override,
+            "editor_url": editor_url,
+            "lines": entries,
+        })
+    }
+
+    pub async fn get_edit_state(&self) -> serde_json::Value {
+        let key = self.current_key.read().await.clone();
+        let snap = self.current.read().await.clone();
+        let entries = extract_lrc_entries(&snap.lrc);
+        let editor_url = detect_tr_editor_url();
+        let draft_opt = self.edit_draft.read().await.clone();
+
+        let (status, chosen_idx) = match draft_opt {
+            Some(ref d) if d.song_key == key && !entries.is_empty() => {
+                let idx = if d.line_index < entries.len()
+                    && entries[d.line_index].text.trim() == d.line_text.trim()
+                {
+                    d.line_index
+                } else {
+                    entries
+                        .iter()
+                        .position(|e| e.text.trim() == d.line_text.trim())
+                        .unwrap_or(d.line_index.min(entries.len() - 1))
+                };
+                (d.status.clone(), Some(idx))
+            }
+            _ => ("idle".to_string(), if entries.is_empty() { None } else { Some(0) }),
+        };
+
+        if let Some(idx) = chosen_idx {
+            let chosen = &entries[idx];
+            let ov_key = tr_override_key(&key, &chosen.text);
+            let has_override = self.tr_overrides.read().await.contains_key(&ov_key);
+            serde_json::json!({
+                "status": status,
+                "song_key": key,
+                "artist": snap.artist,
+                "title": snap.title,
+                "line_index": chosen.index,
+                "line_text": chosen.text,
+                "romaji": chosen.romaji,
+                "current_translation": chosen.translation,
+                "has_override": has_override,
+                "editor_url": editor_url,
+                "lines": entries,
+            })
+        } else {
+            serde_json::json!({
+                "status": if snap.status == "ready" { "idle" } else { "no_lyrics" },
+                "song_key": key,
+                "artist": snap.artist,
+                "title": snap.title,
+                "line_index": 0,
+                "line_text": "",
+                "romaji": "",
+                "current_translation": "",
+                "has_override": false,
+                "editor_url": editor_url,
+                "lines": entries,
+            })
+        }
+    }
+
+    pub async fn set_line_translation_override(
+        &self,
+        line_text: &str,
+        new_translation: &str,
+    ) -> Result<serde_json::Value, String> {
+        let trimmed_line = line_text.trim();
+        if trimmed_line.is_empty() {
+            return Err("Falta el texto del verso original".to_string());
+        }
+        let clean_tr = sanitize_single_line_translation(new_translation);
+
+        let key = self.current_key.read().await.clone();
+        if key.is_empty() {
+            return Err("No hay canción activa".to_string());
+        }
+
+        let (updated_lrc, updated_fetched, artist_ctx, title_ctx, line_idx) = {
+            let mut cur = self.current.write().await;
+            if cur.status != "ready" || cur.lrc.trim().is_empty() {
+                return Err("No hay letra cargada para editar".to_string());
+            }
+            let entries = extract_lrc_entries(&cur.lrc);
+            let mut tr_map: HashMap<String, String> = HashMap::new();
+            for e in &entries {
+                if !e.translation.trim().is_empty() {
+                    tr_map.insert(e.text.clone(), sanitize_single_line_translation(&e.translation));
+                }
+            }
+            if clean_tr.is_empty() {
+                tr_map.remove(trimmed_line);
+            } else {
+                tr_map.insert(trimmed_line.to_string(), clean_tr.clone());
+            }
+            let merged = apply_translation_map_to_lrc(&cur.lrc, &tr_map);
+            cur.lrc = merged.clone();
+            let fetched = FetchedLyrics {
+                source: cur.source.clone(),
+                synced: cur.synced,
+                word_synced: cur.word_synced,
+                tr_status: cur.tr_status.clone(),
+                line_count: cur.line_count,
+                lrc: merged.clone(),
+            };
+            let line_idx = entries
+                .iter()
+                .position(|e| e.text.trim() == trimmed_line)
+                .unwrap_or(0);
+            let artist_ctx = Some(cur.artist.trim().to_string()).filter(|s| !s.is_empty());
+            let title_ctx = Some(cur.title.trim().to_string()).filter(|s| !s.is_empty());
+            (merged, fetched, artist_ctx, title_ctx, line_idx)
+        };
+
+        {
+            let mut ov = self.tr_overrides.write().await;
+            ov.insert(tr_override_key(&key, trimmed_line), clean_tr.clone());
+            save_tr_overrides(&self.overrides_path, &ov)?;
+        }
+
+        {
+            let mut cache = self.cache.write().await;
+            if let Some(entry) = cache.get_mut(&key) {
+                if let Some(ref mut data) = entry.data {
+                    data.lrc = updated_lrc;
+                }
+            }
+        }
+        write_lrc_atomic(&format_lrc_file(&updated_fetched));
+
+        {
+            let mut draft = self.edit_draft.write().await;
+            *draft = Some(LyricsEditDraft {
+                song_key: key.clone(),
+                line_index: line_idx,
+                line_text: trimmed_line.to_string(),
+                status: if clean_tr.is_empty() {
+                    "cleared".to_string()
+                } else {
+                    "saved".to_string()
+                },
+            });
+        }
+
+        // Best-effort sync to VPS (ignored silently if endpoint does not exist yet or network is down)
+        let client = self.client.clone();
+        let url = format!("{}/api/translate/override", cdplayer_api_base_url());
+        let line_owned = trimmed_line.to_string();
+        let tr_owned = clean_tr.clone();
+        tokio::spawn(async move {
+            let _ = client
+                .post(&url)
+                .timeout(Duration::from_secs(5))
+                .json(&TranslateOverrideRequest {
+                    line: line_owned,
+                    translation: tr_owned,
+                    source: "auto",
+                    target: "es",
+                    artist: artist_ctx,
+                    title: title_ctx,
+                })
+                .send()
+                .await;
+        });
+
+        Ok(self.get_edit_state().await)
+    }
+
+    pub async fn retranslate_single_line(
+        self: &Arc<Self>,
+        line_text: Option<&str>,
+        line_index: Option<usize>,
+    ) -> &'static str {
+        let (my_gen, key, target_text, target_idx, context_lines, prev_tr_status, artist_ctx, title_ctx, loading_fetched) = {
+            let mut cur = self.current.write().await;
+            if cur.status != "ready" || cur.lrc.trim().is_empty() {
+                return "no_lyrics";
+            }
+            let entries = extract_lrc_entries(&cur.lrc);
+            if entries.is_empty() {
+                return "no_lyrics";
+            }
+
+            let idx = if let Some(i) = line_index.filter(|&i| i < entries.len()) {
+                i
+            } else if let Some(txt) = line_text.map(str::trim).filter(|s| !s.is_empty()) {
+                match entries.iter().position(|e| e.text.trim() == txt) {
+                    Some(i) => i,
+                    None => 0,
+                }
+            } else {
+                0
+            };
+
+            let target_text = line_text
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| entries[idx].text.clone());
+
+            let mut ctx_lines: Vec<String> = Vec::new();
+            let start = idx.saturating_sub(TRANSLATE_CONTEXT_RADIUS);
+            let end = (idx + TRANSLATE_CONTEXT_RADIUS + 1).min(entries.len());
+            for (i, e) in entries[start..end].iter().enumerate() {
+                let real_i = start + i;
+                if real_i == idx {
+                    continue;
+                }
+                let t = e.text.trim();
+                if !t.is_empty() && t != target_text.trim() && !ctx_lines.iter().any(|c| c == t) {
+                    ctx_lines.push(t.to_string());
+                }
+            }
+
+            let prev_tr_status = cur.tr_status.clone();
+            cur.tr_status = "loading".to_string();
+            let fetched = FetchedLyrics {
+                source: cur.source.clone(),
+                synced: cur.synced,
+                word_synced: cur.word_synced,
+                tr_status: "loading".to_string(),
+                line_count: cur.line_count,
+                lrc: cur.lrc.clone(),
+            };
+            let artist_ctx = Some(cur.artist.trim().to_string()).filter(|s| !s.is_empty());
+            let title_ctx = Some(cur.title.trim().to_string()).filter(|s| !s.is_empty());
+            let gen = self.generation.load(Ordering::SeqCst);
+            let k = self.current_key.read().await.clone();
+            (
+                gen,
+                k,
+                target_text,
+                idx,
+                ctx_lines,
+                prev_tr_status,
+                artist_ctx,
+                title_ctx,
+                fetched,
+            )
+        };
+
+        // Remove any manual override for this line so retranslation takes precedence
+        {
+            let mut ov = self.tr_overrides.write().await;
+            if ov.remove(&tr_override_key(&key, &target_text)).is_some() {
+                let _ = save_tr_overrides(&self.overrides_path, &ov);
+            }
+        }
+        {
+            let mut draft = self.edit_draft.write().await;
+            *draft = Some(LyricsEditDraft {
+                song_key: key.clone(),
+                line_index: target_idx,
+                line_text: target_text.clone(),
+                status: "retranslating".to_string(),
+            });
+        }
+        write_lrc_atomic(&format_lrc_file(&loading_fetched));
+
+        let mgr = Arc::clone(self);
+        tokio::spawn(async move {
+            let url = format!("{}/api/translate", cdplayer_api_base_url());
+            let ctx_opt = if context_lines.is_empty() {
+                None
+            } else {
+                Some(context_lines)
+            };
+            let mut parsed_opt: Option<TranslateResponse> = None;
+            for attempt in 0..2 {
+                if mgr.generation.load(Ordering::SeqCst) != my_gen {
+                    return;
+                }
+                let resp = match mgr
+                    .client
+                    .post(&url)
+                    .timeout(TRANSLATE_TIMEOUT)
+                    .json(&TranslateRequest {
+                        lines: vec![target_text.clone()],
+                        source: "auto",
+                        target: "es",
+                        artist: artist_ctx.clone(),
+                        title: title_ctx.clone(),
+                        context_lines: ctx_opt.clone(),
+                        force_refresh: Some(true),
+                    })
+                    .send()
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        tracing::warn!(
+                            "[Lyrics] Retranslate line error (intento {}/2): {}",
+                            attempt + 1,
+                            e
+                        );
+                        if attempt == 0 {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            continue;
+                        }
+                        break;
+                    }
+                };
+                if !resp.status().is_success() {
+                    let status = resp.status();
+                    let retryable = status.is_server_error()
+                        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                        || status == reqwest::StatusCode::REQUEST_TIMEOUT;
+                    tracing::warn!(
+                        "[Lyrics] Retranslate line devolvió HTTP {} (intento {}/2)",
+                        status,
+                        attempt + 1
+                    );
+                    if retryable && attempt == 0 {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        continue;
+                    }
+                    break;
+                }
+                match resp.json::<TranslateResponse>().await {
+                    Ok(p) => {
+                        parsed_opt = Some(p);
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "[Lyrics] Respuesta inválida en retranslate line (intento {}/2): {}",
+                            attempt + 1,
+                            e
+                        );
+                        if attempt == 0 {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if mgr.generation.load(Ordering::SeqCst) != my_gen {
+                return;
+            }
+
+            let fresh_tr = parsed_opt.and_then(|p| {
+                let first = p.translations.into_iter().next()?;
+                let clean = sanitize_single_line_translation(&first);
+                if !clean.is_empty() && !clean.eq_ignore_ascii_case(target_text.trim()) {
+                    Some(clean)
+                } else {
+                    None
+                }
+            });
+
+            let restore_status = if prev_tr_status == "loading" {
+                String::new()
+            } else {
+                prev_tr_status
+            };
+
+            let (final_fetched, ok) = {
+                let mut cur = mgr.current.write().await;
+                let ok = fresh_tr.is_some();
+                if let Some(ref tr_val) = fresh_tr {
+                    let entries = extract_lrc_entries(&cur.lrc);
+                    let mut tr_map: HashMap<String, String> = HashMap::new();
+                    for e in &entries {
+                        if !e.translation.trim().is_empty() {
+                            tr_map.insert(
+                                e.text.clone(),
+                                sanitize_single_line_translation(&e.translation),
+                            );
+                        }
+                    }
+                    tr_map.insert(target_text.clone(), tr_val.clone());
+                    cur.lrc = apply_translation_map_to_lrc(&cur.lrc, &tr_map);
+                }
+                cur.tr_status = restore_status.clone();
+                let f = FetchedLyrics {
+                    source: cur.source.clone(),
+                    synced: cur.synced,
+                    word_synced: cur.word_synced,
+                    tr_status: cur.tr_status.clone(),
+                    line_count: cur.line_count,
+                    lrc: cur.lrc.clone(),
+                };
+                (f, ok)
+            };
+
+            {
+                let mut cache = mgr.cache.write().await;
+                if let Some(entry) = cache.get_mut(&key) {
+                    if let Some(ref mut data) = entry.data {
+                        data.lrc = final_fetched.lrc.clone();
+                        data.tr_status = final_fetched.tr_status.clone();
+                    }
+                }
+            }
+            write_lrc_atomic(&format_lrc_file(&final_fetched));
+
+            {
+                let mut draft = mgr.edit_draft.write().await;
+                if let Some(ref mut d) = *draft {
+                    if d.song_key == key && d.line_text.trim() == target_text.trim() {
+                        d.status = if ok { "saved" } else { "error" }.to_string();
+                    }
+                }
+            }
+            if ok {
+                tracing::info!("[Lyrics] Línea retraducida: {}", target_text);
+            } else {
+                tracing::warn!("[Lyrics] No se pudo retraducir la línea: {}", target_text);
+            }
+        });
+
+        "retranslating"
     }
 
     async fn enrich_lrc_with_romaji(&self, lrc: &str) -> String {
@@ -1734,14 +2400,75 @@ pub fn apply_romaji_map_to_lrc(lrc: &str, romaji_map: &HashMap<String, String>) 
     out
 }
 
+pub fn sanitize_single_line_translation(s: &str) -> String {
+    let normalized = s.replace("\r\n", " ").replace(['\n', '\r'], " ");
+    normalized.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub fn normalize_llm_batch_translations(orig_lines: &[String], raw: Vec<String>) -> Vec<String> {
+    if orig_lines.len() > 1 && raw.len() == orig_lines.len() {
+        let first = raw[0].trim();
+        if !first.is_empty() && raw.iter().all(|r| r.trim() == first) {
+            let split: Vec<&str> = first
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect();
+            if split.len() == orig_lines.len() {
+                return split
+                    .into_iter()
+                    .map(sanitize_single_line_translation)
+                    .collect();
+            }
+        }
+    }
+    raw.into_iter()
+        .map(|s| sanitize_single_line_translation(&s))
+        .collect()
+}
+
+pub fn extract_lrc_entries(lrc: &str) -> Vec<LrcVerseEntry> {
+    let mut entries: Vec<LrcVerseEntry> = Vec::new();
+    for raw_line in lrc.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if let Some(rom) = line.strip_prefix("# romaji: ") {
+            if let Some(last) = entries.last_mut() {
+                last.romaji = rom.trim().to_string();
+            }
+            continue;
+        }
+        if let Some(tr) = line.strip_prefix("# tr: ") {
+            if let Some(last) = entries.last_mut() {
+                last.translation = sanitize_single_line_translation(tr);
+            }
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        if let Some(plain) = extract_lrc_plain_text(line) {
+            let ts = extract_lrc_timestamp(line).unwrap_or(0.0);
+            let idx = entries.len();
+            entries.push(LrcVerseEntry {
+                index: idx,
+                time: ts,
+                text: plain,
+                romaji: String::new(),
+                translation: String::new(),
+            });
+        }
+    }
+    entries
+}
+
 pub fn apply_translation_map_to_lrc(lrc: &str, tr_map: &HashMap<String, String>) -> String {
     fn emit_tr(out: &mut String, pending: &mut Option<String>, tr_map: &HashMap<String, String>) {
         if let Some(plain) = pending.take() {
             if let Some(tr) = tr_map.get(&plain) {
-                let t = tr.trim();
+                let t = sanitize_single_line_translation(tr);
                 if !t.is_empty() && !t.eq_ignore_ascii_case(plain.trim()) {
                     out.push_str("# tr: ");
-                    out.push_str(t);
+                    out.push_str(&t);
                     out.push('\n');
                 }
             }
@@ -2143,5 +2870,84 @@ lines:
         assert_eq!(single.len(), 1);
         assert_eq!(single[0].0, vec!["A", "B"]);
         assert!(single[0].1.is_empty());
+    }
+
+    #[test]
+    fn normalize_llm_batch_splits_duplicated_multiline_block() {
+        let orig: Vec<String> = (1..=5).map(|i| format!("orig-{i}")).collect();
+        let dup = "Linea uno\nLinea dos\n\nLinea tres\r\nLinea cuatro\nLinea cinco".to_string();
+        let raw = vec![dup.clone(), dup.clone(), dup.clone(), dup.clone(), dup];
+        let fixed = normalize_llm_batch_translations(&orig, raw);
+        assert_eq!(
+            fixed,
+            vec![
+                "Linea uno",
+                "Linea dos",
+                "Linea tres",
+                "Linea cuatro",
+                "Linea cinco"
+            ]
+        );
+
+        let mixed = normalize_llm_batch_translations(
+            &["a".into(), "b".into()],
+            vec!["uno\ndos".into(), "tres".into()],
+        );
+        assert_eq!(mixed, vec!["uno dos", "tres"]);
+    }
+
+    #[test]
+    fn apply_translation_map_sanitizes_newlines() {
+        let lrc = "[00:05.00]幸せについて\n# romaji: shiawase ni tsuite\n";
+        let mut tr = HashMap::new();
+        tr.insert(
+            "幸せについて".to_string(),
+            "Sobre la\nfelicidad\r\n  querida  ".to_string(),
+        );
+        let out = apply_translation_map_to_lrc(lrc, &tr);
+        assert_eq!(
+            out,
+            "[00:05.00]幸せについて\n# romaji: shiawase ni tsuite\n# tr: Sobre la felicidad querida\n"
+        );
+    }
+
+    #[test]
+    fn override_store_roundtrip_and_apply() {
+        let path = PathBuf::from(format!(
+            "/tmp/cdplayer_test_tr_overrides_{}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+        let mut map = HashMap::new();
+        map.insert(
+            tr_override_key("maaya|shiawase", "幸せについて"),
+            "La felicidad, esa sensación".to_string(),
+        );
+        map.insert(
+            tr_override_key("maaya|shiawase", "二行目"),
+            String::new(),
+        );
+        save_tr_overrides(&path, &map).expect("save overrides");
+        let loaded = load_tr_overrides(&path);
+        assert_eq!(loaded, map);
+
+        let lrc = "[00:05.00]幸せについて\n# tr: Mal traducido\n[00:10.00]二行目\n# tr: Borrar esto\n";
+        let entries = extract_lrc_entries(lrc);
+        assert_eq!(entries.len(), 2);
+        let mut tr_map = HashMap::new();
+        let prefix = "maaya|shiawase||";
+        for (k, v) in &loaded {
+            if let Some(orig) = k.strip_prefix(prefix) {
+                if !v.is_empty() {
+                    tr_map.insert(orig.to_string(), v.clone());
+                }
+            }
+        }
+        let applied = apply_translation_map_to_lrc(lrc, &tr_map);
+        assert_eq!(
+            applied,
+            "[00:05.00]幸せについて\n# tr: La felicidad, esa sensación\n[00:10.00]二行目\n"
+        );
+        let _ = fs::remove_file(&path);
     }
 }

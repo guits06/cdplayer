@@ -16,7 +16,8 @@ echo "[build-rpi] 1/4 Validación sintáctica C y tests unitarios host..."
 gcc -Wall -Wextra -fsyntax-only "${REPO}/cdda_engine.c"
 (cd "$REPO" && cargo test)
 
-echo "[build-rpi] 2/4 Compilación cruzada Rust + C (${TARGET} --release)..."
+echo "[build-rpi] 2/4 Compilación cruzada Rust + C (${TARGET} --release, Cortex-A53)..."
+RUSTFLAGS="-C target-cpu=cortex-a53" \
 CC_aarch64_unknown_linux_gnu="${REPO}/scripts/rpi-clang.sh" \
 AR_aarch64_unknown_linux_gnu="llvm-ar" \
 CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="${REPO}/scripts/rpi-clang.sh" \
@@ -25,9 +26,9 @@ cargo build --manifest-path "${REPO}/Cargo.toml" --release --target "$TARGET"
 llvm-strip "${OUT_DIR}/cdplayer"
 llvm-strip "${OUT_DIR}/rpi_audio_receiver"
 
-echo "[build-rpi] 3/4 Compilación cruzada touch-panel/cdpanel.cpp -> cdpanel.arm64..."
+echo "[build-rpi] 3/4 Compilación cruzada touch-panel/cdpanel.cpp -> cdpanel.arm64 (Cortex-A53)..."
 "${REPO}/scripts/rpi-clang++.sh" \
-  -O3 -Wall -Wextra -std=c++17 \
+  -O3 -mcpu=cortex-a53 -Wall -Wextra -std=c++17 \
   -I"${SYSROOT}/usr/include/SDL2" -D_REENTRANT \
   "${REPO}/touch-panel/cdpanel.cpp" \
   -o "$PANEL_OUT" \

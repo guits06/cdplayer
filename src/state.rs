@@ -50,6 +50,8 @@ pub struct RipStatus {
     pub editor_url: String,
     pub album_year: String,
     pub album_genre: String,
+    pub disc_number: u32,
+    pub disc_total: u32,
 }
 
 impl Default for RipStatus {
@@ -82,6 +84,8 @@ impl Default for RipStatus {
             editor_url: String::new(),
             album_year: String::new(),
             album_genre: String::new(),
+            disc_number: 0,
+            disc_total: 0,
         }
     }
 }
@@ -302,7 +306,7 @@ pub struct PlayerState {
     pub pc_session_connected: bool,
     pub pc_client_label: String,
     pub pc_manual_block_until: Option<Instant>,
-    pub saved_cd_artist: Option<String>,
+    pub pc_status_label: String,
     pub buffer_ms: i32,
     pub buffer_fill_pct: i32,
     pub pause_position: f64,
@@ -342,6 +346,8 @@ pub struct PlayerState {
     // Rip status (additive nested object in /api/status)
     pub album_year: String,
     pub album_genre: String,
+    pub disc_number: u32,
+    pub disc_total: u32,
     pub rip_cover_id: String,
     pub rip_cancel: Option<Arc<AtomicBool>>,
     pub rip: RipStatus,
@@ -364,7 +370,7 @@ impl PlayerState {
             pc_session_connected: false,
             pc_client_label: String::new(),
             pc_manual_block_until: None,
-            saved_cd_artist: None,
+            pc_status_label: String::new(),
             buffer_ms: 2500,
             buffer_fill_pct: 0,
             pause_position: 0.0,
@@ -401,6 +407,8 @@ impl PlayerState {
 
             album_year: String::new(),
             album_genre: String::new(),
+            disc_number: 0,
+            disc_total: 0,
             rip_cover_id: String::new(),
             rip_cancel: None,
             rip: RipStatus::default(),
@@ -422,6 +430,34 @@ impl PlayerState {
             self.rip.rip_status = "cancelled".to_string();
             self.rip.rip_stage = reason.to_string();
         }
+    }
+
+    pub fn reset_rip_for_disc_change(&mut self, _reason: &str) {
+        if let Some(flag) = self.rip_cancel.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        unsafe {
+            crate::cdda_ffi::cdda_rip_stop();
+        }
+        self.rip = RipStatus::default();
+    }
+
+    pub fn clear_disc_state(&mut self, reason: &str) {
+        self.reset_rip_for_disc_change(reason);
+        self.tracks.clear();
+        self.album_title.clear();
+        self.album_artist.clear();
+        self.album_year.clear();
+        self.album_genre.clear();
+        self.disc_number = 0;
+        self.disc_total = 0;
+        self.rip_cover_id.clear();
+        self.cover_url.clear();
+        self.toc_offsets.clear();
+        self.toc_leadout = 0;
+        self.current_track = 1;
+        self.pause_position = 0.0;
+        self.bytes_played = 0;
     }
 
     pub fn current_track_lyrics_meta(&self) -> (String, String, String, f64) {
@@ -468,7 +504,11 @@ impl PlayerState {
             buffer_ms: self.buffer_ms,
             buffer_fill_pct: self.buffer_fill_pct,
             album_title: self.album_title.clone(),
-            album_artist: self.album_artist.clone(),
+            album_artist: if self.pc_audio_active {
+                self.pc_status_label.clone()
+            } else {
+                self.album_artist.clone()
+            },
             cover_url: if self.bluetooth_active {
                 self.bt_cover_url.clone()
             } else {
@@ -497,6 +537,8 @@ impl PlayerState {
                 let mut rip = self.rip.clone();
                 rip.album_year = self.album_year.clone();
                 rip.album_genre = self.album_genre.clone();
+                rip.disc_number = self.disc_number;
+                rip.disc_total = self.disc_total;
                 if rip.editor_url.is_empty() {
                     rip.editor_url = "http://192.168.0.212:8000/rip.html".to_string();
                 }
@@ -663,5 +705,45 @@ mod tests {
         assert_eq!(rip["active"], serde_json::json!(false));
         assert_eq!(rip["rip_status"], serde_json::json!("idle"));
         assert_eq!(rip["eta_seconds"], serde_json::json!(-1));
+        assert_eq!(rip["disc_number"], serde_json::json!(0));
+        assert_eq!(rip["disc_total"], serde_json::json!(0));
+    }
+
+    #[test]
+    fn reset_rip_and_pc_audio_label_isolation() {
+        let mut s = PlayerState::new();
+        s.album_artist = "Anri".to_string();
+        s.album_title = "Timely!!".to_string();
+        s.album_year = "1983".to_string();
+        s.album_genre = "City Pop".to_string();
+        s.disc_number = 2;
+        s.disc_total = 3;
+        s.pc_audio_active = true;
+        s.pc_status_label = "eruchi • 24-bit/48kHz • 1.7ms".to_string();
+
+        let snap_pc = s.snapshot();
+        assert_eq!(snap_pc.album_artist, "eruchi • 24-bit/48kHz • 1.7ms");
+        assert_eq!(s.album_artist, "Anri");
+        assert_eq!(snap_pc.rip.disc_number, 2);
+        assert_eq!(snap_pc.rip.disc_total, 3);
+
+        s.pc_audio_active = false;
+        assert_eq!(s.snapshot().album_artist, "Anri");
+
+        s.rip.active = false;
+        s.rip.rip_status = "done".to_string();
+        s.rip.disc_pct = 100.0;
+        s.reset_rip_for_disc_change("Cambio de disco");
+        assert_eq!(s.rip.rip_status, "idle");
+        assert_eq!(s.rip.disc_pct, 0.0);
+
+        s.rip.rip_status = "error".to_string();
+        s.clear_disc_state("Disco expulsado");
+        assert_eq!(s.rip.rip_status, "idle");
+        assert_eq!(s.disc_number, 0);
+        assert_eq!(s.disc_total, 0);
+        assert!(s.album_artist.is_empty());
+        assert!(s.album_year.is_empty());
+        assert!(s.album_genre.is_empty());
     }
 }

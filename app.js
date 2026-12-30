@@ -535,10 +535,13 @@ function escapeHtml(str) {
 async function applyRelease(release) {
     try {
         const body = {
-            title:     release.title,
-            artist:    release.artist,
-            cover_url: release.cover_url,
-            tracks:    release.tracks,
+            title:       release.title,
+            artist:      release.artist,
+            year:        release.year || "",
+            disc_number: release.disc_number || 0,
+            disc_total:  release.disc_total || 0,
+            cover_url:   release.cover_url,
+            tracks:      release.tracks,
         };
         const resp = await fetch(`${API_BASE}/api/set_release`, {
             method: "POST",

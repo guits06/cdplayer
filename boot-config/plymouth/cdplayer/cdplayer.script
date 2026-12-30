@@ -1,0 +1,42 @@
+Window.SetBackgroundTopColor(0.137, 0.102, 0.180);
+Window.SetBackgroundBottomColor(0.137, 0.102, 0.180);
+
+ox = Math.Int((Window.GetWidth() - 800) / 2);
+oy = Math.Int((Window.GetHeight() - 480) / 2);
+
+for (i = 0; i < 36; i++) frames[i] = Image("disc" + i + ".png");
+disc = Sprite(frames[0]);
+panel = Sprite(Image("panel.png"));
+bar_full = Image("bar.png");
+bar = Sprite();
+bar.SetPosition(ox + 480, oy + 472, 2);
+
+tick = 0;
+progress = 0;
+
+fun ease(t) {
+  if (t > 1) t = 1;
+  if (t < 0) t = 0;
+  return 1 - (1 - t) * (1 - t);
+}
+
+# Se llama unas 50 veces por segundo
+fun refresh() {
+  tick++;
+  disc.SetImage(frames[Math.Int(tick / 2) % 36]);
+
+  rise = ease(tick / 40);          # sube al centro
+  move = ease((tick - 70) / 30);   # se aparta y entra el panel
+  disc.SetPosition(ox + 220 - 160 * move, oy + 60 + 420 * (1 - rise), 1);
+  panel.SetPosition(ox + 480 + (Window.GetWidth() - ox - 480) * (1 - move), oy, 1);
+
+  w = Math.Int(320 * progress * move);
+  if (w > 0) bar.SetImage(bar_full.Scale(w, 8));
+}
+Plymouth.SetRefreshFunction(refresh);
+
+fun on_progress(duration, p) {
+  if (p > progress) progress = p;
+  if (progress > 1) progress = 1;
+}
+Plymouth.SetBootProgressFunction(on_progress);

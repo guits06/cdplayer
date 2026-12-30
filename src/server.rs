@@ -4,7 +4,7 @@ use crate::hardware::{
     eject_cd_tray, get_audio_interfaces, get_cd_device, refresh_usb_dac, sync_external_volume,
 };
 use crate::lyrics::LyricsManager;
-use crate::musicbrainz::{query_musicbrainz, resolve_cover_art_url};
+use crate::musicbrainz::{query_musicbrainz, resolve_album_enrichment};
 use crate::pc_audio::{start_pc_audio_receiver, stop_pc_audio_receiver};
 use crate::playback::{pause_playback, resume_playback, start_playback_unsafe, stop_playback_unsafe};
 use crate::ripper;
@@ -39,6 +39,13 @@ pub fn create_router(ctx: AppContext) -> Router {
         .route("/api/interfaces", get(handle_get_interfaces))
         .route("/api/volume", get(handle_get_volume))
         .route("/api/lyrics", get(handle_get_lyrics))
+        .route("/api/lyrics/edit", get(handle_get_lyrics_edit))
+        .route("/api/lyrics/edit/prepare", post(handle_post_lyrics_edit_prepare))
+        .route("/api/lyrics/override", post(handle_post_lyrics_override))
+        .route(
+            "/api/lyrics/retranslate_line",
+            post(handle_post_lyrics_retranslate_line),
+        )
         .route("/api/lyrics/translate", post(handle_post_lyrics_translate))
         .route("/api/tracks", get(handle_get_tracks))
         .route("/api/play", get(handle_get_play))
@@ -193,6 +200,85 @@ async fn handle_post_lyrics_translate(State(ctx): State<AppContext>, req: Reques
         .get("start_time")
         .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
     let status = ctx.lyrics.request_translation(start_time).await;
+    json_response(&serde_json::json!({ "status": status }), StatusCode::OK)
+}
+
+async fn handle_get_lyrics_edit(State(ctx): State<AppContext>) -> Response {
+    let state = ctx.lyrics.get_edit_state().await;
+    json_response(&state, StatusCode::OK)
+}
+
+async fn handle_post_lyrics_edit_prepare(State(ctx): State<AppContext>, req: Request) -> Response {
+    let params = parse_params(req).await;
+    let line_text = params
+        .get("line_text")
+        .or_else(|| params.get("text"))
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
+    let line_index = params
+        .get("line_index")
+        .or_else(|| params.get("index"))
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        })
+        .map(|n| n as usize);
+    let state = ctx
+        .lyrics
+        .prepare_edit_line(line_text.as_deref(), line_index)
+        .await;
+    json_response(&state, StatusCode::OK)
+}
+
+async fn handle_post_lyrics_override(State(ctx): State<AppContext>, req: Request) -> Response {
+    let params = parse_params(req).await;
+    let line_text = params
+        .get("line_text")
+        .or_else(|| params.get("line"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let translation = params
+        .get("translation")
+        .or_else(|| params.get("tr"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    match ctx
+        .lyrics
+        .set_line_translation_override(&line_text, &translation)
+        .await
+    {
+        Ok(state) => json_response(&state, StatusCode::OK),
+        Err(msg) => json_response(
+            &serde_json::json!({ "status": "error", "error": msg }),
+            StatusCode::BAD_REQUEST,
+        ),
+    }
+}
+
+async fn handle_post_lyrics_retranslate_line(
+    State(ctx): State<AppContext>,
+    req: Request,
+) -> Response {
+    let params = parse_params(req).await;
+    let line_text = params
+        .get("line_text")
+        .or_else(|| params.get("line"))
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
+    let line_index = params
+        .get("line_index")
+        .or_else(|| params.get("index"))
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        })
+        .map(|n| n as usize);
+    let status = ctx
+        .lyrics
+        .retranslate_single_line(line_text.as_deref(), line_index)
+        .await;
     json_response(&serde_json::json!({ "status": status }), StatusCode::OK)
 }
 
@@ -430,34 +516,22 @@ async fn handle_post_play(State(ctx): State<AppContext>, req: Request) -> Respon
         .unwrap_or(0.0);
 
     let mut should_start = false;
+    let mut should_resume = false;
     let mut track_to_play = 1;
-    let mut actual_seek = seek_time;
+    let actual_seek = seek_time;
 
     {
-        let mut s = ctx.state.write().await;
+        let s = ctx.state.read().await;
         if s.rip.active && (target_track.is_some() || seek_time > 0.0) {
             return rip_locked_response();
         }
         if s.state == "paused" && target_track.is_none() && seek_time == 0.0 {
-            let mut st = crate::cdda_ffi::CDStatusC::default();
-            unsafe {
-                crate::cdda_ffi::cdda_get_status(&mut st);
-            }
-            if st.state == 2 {
-                unsafe {
-                    crate::cdda_ffi::cdda_resume();
-                }
-                s.state = "playing".to_string();
-                s.play_start_time = Some(std::time::Instant::now());
-            } else if s.rip.active {
-                return rip_locked_response();
-            } else {
-                should_start = true;
-                track_to_play = s.current_track;
-                actual_seek = s.pause_position;
-            }
-        } else if s.state == "playing" && target_track.is_none() && seek_time == 0.0 {
-            // Already playing
+            should_resume = true;
+        } else if (s.state == "playing" || s.state == "starting")
+            && target_track.is_none()
+            && seek_time == 0.0
+        {
+            // Already playing or starting
         } else if s.rip.active {
             return rip_locked_response();
         } else {
@@ -466,7 +540,14 @@ async fn handle_post_play(State(ctx): State<AppContext>, req: Request) -> Respon
         }
     }
 
-    if should_start {
+    if should_resume {
+        resume_playback(
+            ctx.state.clone(),
+            Some(ctx.bluetooth.clone()),
+            Some(ctx.lyrics.clone()),
+        )
+        .await;
+    } else if should_start {
         start_playback_unsafe(
             ctx.state.clone(),
             Some(ctx.bluetooth.clone()),
@@ -758,15 +839,8 @@ async fn handle_post_eject(State(ctx): State<AppContext>) -> Response {
     ctx.lyrics.clear().await;
     {
         let mut s = ctx.state.write().await;
-        s.cancel_active_rip("Disco expulsado");
+        s.clear_disc_state("Disco expulsado");
         s.state = "no_disc".to_string();
-        s.tracks.clear();
-        s.album_title.clear();
-        s.album_artist.clear();
-        s.album_year.clear();
-        s.album_genre.clear();
-        s.rip_cover_id.clear();
-        s.cover_url.clear();
         s.error_message.clear();
         s.last_eject_time = std::time::Instant::now();
     }
@@ -875,6 +949,24 @@ async fn handle_post_set_release(State(ctx): State<AppContext>, req: Request) ->
         .and_then(|v| v.as_str())
         .unwrap_or_default()
         .to_string();
+    let new_year = params
+        .get("year")
+        .or_else(|| params.get("album_year"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string());
+    let new_genre = params
+        .get("genre")
+        .or_else(|| params.get("album_genre"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string());
+    let new_disc_num = params.get("disc_number").and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+    });
+    let new_disc_total = params.get("disc_total").and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+    });
 
     let (meta_opt, cover_resolve_opt) = {
         let mut s = ctx.state.write().await;
@@ -886,6 +978,24 @@ async fn handle_post_set_release(State(ctx): State<AppContext>, req: Request) ->
         }
         if !new_cover.is_empty() {
             s.cover_url = new_cover.clone();
+        }
+        if let Some(y) = new_year.filter(|y| !y.is_empty()) {
+            s.album_year = y.clone();
+            s.rip.album_year = y;
+        }
+        if let Some(g) = new_genre.filter(|g| !g.is_empty()) {
+            s.album_genre = g.clone();
+            s.rip.album_genre = g;
+        }
+        if let Some(dn) = new_disc_num {
+            let v = (dn as u32).min(99);
+            s.disc_number = v;
+            s.rip.disc_number = v;
+        }
+        if let Some(dt) = new_disc_total {
+            let v = (dt as u32).min(99);
+            s.disc_total = v;
+            s.rip.disc_total = v;
         }
 
         if let Some(serde_json::Value::Array(tracks_arr)) = params.get("tracks") {
@@ -927,7 +1037,10 @@ async fn handle_post_set_release(State(ctx): State<AppContext>, req: Request) ->
         }
 
         let cover_resolve = if !s.album_title.is_empty()
-            && (new_cover.is_empty() || new_cover.contains("coverartarchive.org"))
+            && (new_cover.is_empty()
+                || new_cover.contains("coverartarchive.org")
+                || s.album_year.is_empty()
+                || s.album_genre.is_empty())
         {
             Some((
                 s.toc_leadout,
@@ -958,18 +1071,31 @@ async fn handle_post_set_release(State(ctx): State<AppContext>, req: Request) ->
     if let Some((expected_leadout, album_artist, album_title, fallback_cover)) = cover_resolve_opt {
         let state_ref = ctx.state.clone();
         tokio::spawn(async move {
-            let resolved =
-                resolve_cover_art_url(&album_artist, &album_title, "", &fallback_cover).await;
-            if !resolved.is_empty() {
+            let enriched =
+                resolve_album_enrichment(&album_artist, &album_title, "", &fallback_cover).await;
+            if !enriched.cover_url.is_empty()
+                || !enriched.year.is_empty()
+                || !enriched.genre.is_empty()
+            {
                 let mut s = state_ref.write().await;
                 if s.toc_leadout == expected_leadout {
-                    s.cover_url = resolved.clone();
-                    tracing::info!(
-                        "[Cover] Portada CD (set_release) resuelta: {} - {} -> {}",
-                        album_artist,
-                        album_title,
-                        resolved
-                    );
+                    if (s.cover_url.is_empty() || s.cover_url.contains("coverartarchive.org"))
+                        && !enriched.cover_url.is_empty()
+                    {
+                        s.cover_url = enriched.cover_url.clone();
+                        tracing::info!(
+                            "[Cover] Portada CD (set_release) resuelta: {} - {} -> {}",
+                            album_artist,
+                            album_title,
+                            enriched.cover_url
+                        );
+                    }
+                    if s.album_year.is_empty() && !enriched.year.is_empty() {
+                        s.album_year = enriched.year.clone();
+                    }
+                    if s.album_genre.is_empty() && !enriched.genre.is_empty() {
+                        s.album_genre = enriched.genre.clone();
+                    }
                 }
             }
         });
@@ -1043,6 +1169,24 @@ async fn apply_rip_metadata_params(
         if let Some(v) = params.get("album_genre").and_then(|v| v.as_str()) {
             s.album_genre = v.trim().to_string();
             s.rip.album_genre = s.album_genre.clone();
+        }
+        if let Some(val) = params.get("disc_number") {
+            let parsed = val
+                .as_u64()
+                .or_else(|| val.as_str().and_then(|st| st.trim().parse::<u64>().ok()))
+                .unwrap_or(0);
+            let clamped = (parsed as u32).min(99);
+            s.disc_number = clamped;
+            s.rip.disc_number = clamped;
+        }
+        if let Some(val) = params.get("disc_total") {
+            let parsed = val
+                .as_u64()
+                .or_else(|| val.as_str().and_then(|st| st.trim().parse::<u64>().ok()))
+                .unwrap_or(0);
+            let clamped = (parsed as u32).min(99);
+            s.disc_total = clamped;
+            s.rip.disc_total = clamped;
         }
         if let Some(v) = params.get("cover_id").and_then(|v| v.as_str()) {
             let cid = v.trim().to_string();
@@ -1121,16 +1265,20 @@ async fn handle_get_rip_draft(State(ctx): State<AppContext>) -> Response {
     let payload = {
         let s = ctx.state.read().await;
         let toc = ripper::build_toc_param(&s.toc_offsets, s.toc_leadout);
-        let dest = ripper::compute_dest_dir(&s.album_artist, &s.album_title);
+        let dest = ripper::compute_dest_dir(&s.album_artist, &s.album_title, s.disc_number, s.disc_total);
         let mut rip = s.rip.clone();
         rip.editor_url = editor_url.clone();
         rip.album_year = s.album_year.clone();
         rip.album_genre = s.album_genre.clone();
+        rip.disc_number = s.disc_number;
+        rip.disc_total = s.disc_total;
         serde_json::json!({
             "album_title": s.album_title,
             "album_artist": s.album_artist,
             "album_year": s.album_year,
             "album_genre": s.album_genre,
+            "disc_number": s.disc_number,
+            "disc_total": s.disc_total,
             "cover_url": s.cover_url,
             "cover_id": s.rip_cover_id,
             "tracks": s.tracks,
@@ -1297,6 +1445,8 @@ async fn handle_post_rip_prepare(State(ctx): State<AppContext>) -> Response {
         s.rip.editor_url = url;
         s.rip.album_year = s.album_year.clone();
         s.rip.album_genre = s.album_genre.clone();
+        s.rip.disc_number = s.disc_number;
+        s.rip.disc_total = s.disc_total;
     }
     get_snapshot(&ctx).await
 }
