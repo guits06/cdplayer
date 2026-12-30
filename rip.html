@@ -365,7 +365,11 @@
       </table>
     </section>
 
+    <div id="resumeBanner" class="status-msg ok" style="margin-bottom:12px;"></div>
     <div class="footer-bar">
+      <label style="display:inline-flex;align-items:center;gap:6px;font-size:0.88rem;color:var(--ink);cursor:pointer;">
+        <input id="overwriteRip" type="checkbox"> Sobrescribir pistas ya guardadas
+      </label>
       <button id="saveBtn" class="btn">Guardar metadatos</button>
       <button id="startBtn" class="btn btn-primary">Guardar y empezar ripeo FLAC</button>
     </div>
@@ -476,6 +480,7 @@
         album_genre: $("albumGenre").value.trim(),
         disc_number: dn,
         disc_total: dt,
+        overwrite: !!($("overwriteRip") && $("overwriteRip").checked),
         cover_id: state.coverId,
         cover_url: $("coverUrl").value.trim() || state.coverUrl,
         tracks: state.tracks.map(t => ({
@@ -505,6 +510,17 @@
           $("searchQuery").value = `${d.album_artist || ""} ${d.album_title || ""}`.trim();
         }
         renderTracks();
+        const ex = Array.isArray(d.existing_tracks) ? d.existing_tracks : [];
+        const banner = $("resumeBanner");
+        if (ex.length > 0 && banner) {
+          if (d.resume_from_track > 0) {
+            banner.textContent = `Ripeo parcial detectado: ${ex.length} pista(s) ya guardadas en NFS · se reanudará automáticamente desde la pista ${String(d.resume_from_track).padStart(2, "0")}.`;
+            $("startBtn").textContent = `Reanudar desde pista ${String(d.resume_from_track).padStart(2, "0")}`;
+          } else {
+            banner.textContent = `Todas las pistas (${ex.length}) ya están guardadas en NFS. Marca "Sobrescribir" si quieres volver a ripear el disco.`;
+          }
+          banner.className = "status-msg show ok";
+        }
         updateRipProgress(d.rip);
       } catch (e) {
         showMsg("Error cargando datos del CD: " + e.message, false);

@@ -2,10 +2,11 @@
 
 ## Visión de Alto Nivel
 
-`cdplayer` es un binario único en Rust (`tokio` + `axum`) que enlaza estáticamente dos motores nativos en C mediante `cc` en `build.rs`:
+`cdplayer` es un binario único en Rust (`tokio` + `axum`) que enlaza estáticamente dos motores nativos en C y una capa DSP en ensamblador AArch64 (`native/`) mediante `cc` en `build.rs`:
 
 - `cdda_engine.c` (`src/cdda_ffi.rs`): Lectura CDDA bit-perfect con buffer circular RAM de ~17.6 MB (~100 s).
 - `pc_audio_engine.c` (`src/pc_audio_ffi.rs`): Receptor de red PC Audio en C11 con salida directa `hw:AUDIO,0` `S32_LE`.
+- `native/common/` + `native/arm64/*.S`: Kernels DSP bit-exactos en ensamblador AArch64 NEON para Cortex-A53 (`pcm_s16_aarch64.S` `S16→S32`, `pcm_s24_aarch64.S` `PCM24 LE/BE→S32` con `ld1 + 4×tbl`, `gain_q31_aarch64.S` volumen/balance L-R Q31 `sqdmulh` con bypass estricto en `100 %`, `plc_q31_aarch64.S` PLC y *fade-in/out* en punto fijo Q31), más referencia C11 sin UB siempre compilada y suite de verificación/benchmark `native/tests/test_and_bench_dsp.c`.
 
 También se compila el binario auxiliar `rpi_audio_receiver` (`src/bin/rpi_audio_receiver.rs`).
 

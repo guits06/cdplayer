@@ -9,7 +9,8 @@ use futures::StreamExt;
 use reqwest::header::HeaderMap;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::io::{BufWriter, Write};
+use std::collections::HashSet;
+use std::io::{BufWriter, Read, Write};
 use std::net::UdpSocket;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -166,6 +167,42 @@ pub fn sanitize_path_component(raw: &str, fallback: &str) -> String {
 pub fn format_track_filename(track_num: i32, title: &str) -> String {
     let safe_title = sanitize_path_component(title, &format!("Pista {}", track_num));
     format!("{:02} - {}.flac", track_num.max(0), safe_title)
+}
+
+fn format_legacy_track_filename(track_num: i32, title: &str) -> String {
+    let safe_title = sanitize_path_component(title, &format!("Pista {}", track_num));
+    format!("{:02}.{}.flac", track_num.max(0), safe_title)
+}
+
+pub fn is_valid_ripped_flac(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < 4096 {
+        return false;
+    }
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).is_ok() && &magic == b"fLaC"
+}
+
+/// Scans `dest_dir` for tracks that already have a valid completed FLAC file
+/// (matching either Jellyfin `XX - Title.flac` or legacy `XX.Title.flac`).
+pub fn detect_existing_tracks(dest_dir: &Path, tracks: &[TrackInfo]) -> Vec<i32> {
+    if !dest_dir.is_dir() {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    for trk in tracks {
+        let p_new = dest_dir.join(format_track_filename(trk.track, &trk.title));
+        let p_old = dest_dir.join(format_legacy_track_filename(trk.track, &trk.title));
+        if is_valid_ripped_flac(&p_new) || is_valid_ripped_flac(&p_old) {
+            found.push(trk.track);
+        }
+    }
+    found
 }
 
 pub fn compute_album_root_dir(artist: &str, album: &str) -> PathBuf {
@@ -435,7 +472,22 @@ pub struct TrackOffsetPlan {
     pub append_zeros: u64,
 }
 
+#[cfg(test)]
 pub fn plan_track_offset(
+    track_idx: usize,
+    total_tracks: usize,
+    expected_pcm_bytes: u64,
+    offset_samples: i32,
+) -> TrackOffsetPlan {
+    plan_track_offset_in_stream(track_idx, track_idx, total_tracks, expected_pcm_bytes, offset_samples)
+}
+
+/// Offset plan supporting resumed single-pass streams:
+/// `stream_idx == 0` is the first track read from the optical drive in this rip session
+/// (so positive read offset discards leading samples on the first resumed track, preserving
+/// exact AccurateRip sample alignment even when resuming from track K > 1).
+pub fn plan_track_offset_in_stream(
+    stream_idx: usize,
     track_idx: usize,
     total_tracks: usize,
     expected_pcm_bytes: u64,
@@ -443,7 +495,7 @@ pub fn plan_track_offset(
 ) -> TrackOffsetPlan {
     let offset_bytes = (offset_samples.unsigned_abs() as u64) * 4;
     if offset_samples > 0 {
-        let discard_before = if track_idx == 0 {
+        let discard_before = if stream_idx == 0 {
             offset_bytes.min(expected_pcm_bytes)
         } else {
             0
@@ -460,7 +512,7 @@ pub fn plan_track_offset(
             append_zeros,
         }
     } else if offset_samples < 0 {
-        let prepend_zeros = if track_idx == 0 {
+        let prepend_zeros = if stream_idx == 0 {
             offset_bytes.min(expected_pcm_bytes)
         } else {
             0
@@ -682,6 +734,9 @@ struct RipJobSnapshot {
     dest_dir: PathBuf,
     total_sectors: u64,
     drive_offset_samples: i32,
+    start_idx: usize,
+    skip_tracks: HashSet<i32>,
+    already_done_sectors: u64,
 }
 
 async fn check_api_health_rtt() -> Result<u128, String> {
@@ -703,6 +758,7 @@ pub async fn start_rip_job(
     state_ref: Arc<RwLock<PlayerState>>,
     bluetooth: Arc<BluetoothController>,
     lyrics: Arc<LyricsManager>,
+    overwrite: bool,
 ) -> Result<(), String> {
     let base_dir = rip_base_dir();
     let mount_root = base_dir.parent().unwrap_or(&base_dir);
@@ -722,6 +778,33 @@ pub async fn start_rip_job(
         drive_offset_samples
     );
 
+    // Pre-scan NFS for already-completed tracks off the state lock so cancelled/partial rips
+    // automatically resume from the first missing track (unless overwrite == true).
+    let pre_scan = {
+        let s = state_ref.read().await;
+        let album_title = if s.album_title.trim().is_empty() {
+            "Album Desconocido".to_string()
+        } else {
+            s.album_title.clone()
+        };
+        let album_artist = if s.album_artist.trim().is_empty() {
+            "Artista Desconocido".to_string()
+        } else {
+            s.album_artist.clone()
+        };
+        let dest = compute_dest_dir(&album_artist, &album_title, s.disc_number, s.disc_total);
+        (dest, s.tracks.clone())
+    };
+    let existing_list: Vec<i32> = if overwrite {
+        Vec::new()
+    } else {
+        let (dest_c, tracks_c) = pre_scan;
+        tokio::task::spawn_blocking(move || detect_existing_tracks(&dest_c, &tracks_c))
+            .await
+            .unwrap_or_default()
+    };
+    let skip_tracks: HashSet<i32> = existing_list.into_iter().collect();
+
     let (job, cancel_flag, first_track_num) = {
         let mut s = state_ref.write().await;
         if s.rip.active {
@@ -735,8 +818,22 @@ pub async fn start_rip_job(
         }
 
         let tracks = s.tracks.clone();
+        let start_idx = match tracks.iter().position(|t| !skip_tracks.contains(&t.track)) {
+            Some(i) => i,
+            None => {
+                return Err(
+                    "Todas las pistas de este disco ya están ripeadas en NFS (activa 'Sobrescribir' en rip.html para volver a copiar)".to_string(),
+                );
+            }
+        };
+
         let total_sectors: u64 = tracks
             .iter()
+            .map(|t| t.total_sectors.max(0) as u64)
+            .sum();
+        let already_done_sectors: u64 = tracks
+            .iter()
+            .filter(|t| skip_tracks.contains(&t.track))
             .map(|t| t.total_sectors.max(0) as u64)
             .sum();
         let raw_pcm_bytes = total_sectors * (CDDA_SECTOR_BYTES as u64);
@@ -776,14 +873,38 @@ pub async fn start_rip_job(
         s.rip_cancel = Some(flag.clone());
 
         let free_gb = nfs_free_gb(mount_root);
-        let first_t = tracks[0].track;
+        let first_t = tracks[start_idx].track;
+        let already_count = skip_tracks.len() as i32;
+        let track_states: Vec<String> = tracks
+            .iter()
+            .map(|t| {
+                if skip_tracks.contains(&t.track) {
+                    "done".to_string()
+                } else {
+                    "pending".to_string()
+                }
+            })
+            .collect();
         let mut rip = RipStatus::default();
         rip.active = true;
         rip.rip_status = "ripping".to_string();
-        rip.rip_stage = "Iniciando lectura CDDA bit-perfect...".to_string();
+        rip.rip_stage = if already_count > 0 {
+            format!(
+                "Reanudando desde pista {:02} ({} ya guardadas)...",
+                first_t, already_count
+            )
+        } else {
+            "Iniciando lectura CDDA bit-perfect...".to_string()
+        };
         rip.rip_track = first_t;
-        rip.rip_track_title = tracks[0].title.clone();
+        rip.rip_track_title = tracks[start_idx].title.clone();
+        rip.completed_tracks = already_count;
         rip.total_tracks = tracks.len() as i32;
+        rip.disc_pct = if total_sectors > 0 {
+            (already_done_sectors as f64 * 100.0 / total_sectors as f64).clamp(0.0, 99.0)
+        } else {
+            0.0
+        };
         rip.est_total_bytes = est_total_bytes;
         rip.nfs_free_gb = free_gb;
         rip.dest_dir = dest_dir.display().to_string();
@@ -791,13 +912,23 @@ pub async fn start_rip_job(
         rip.format_label = "FLAC -8 · 16b/44.1k".to_string();
         rip.integrity_label = "Verificando...".to_string();
         rip.accuraterip_label = "En curso".to_string();
-        rip.track_states = vec!["pending".to_string(); tracks.len()];
+        rip.track_states = track_states;
         rip.editor_url = detect_local_editor_url();
         rip.album_year = s.album_year.clone();
         rip.album_genre = s.album_genre.clone();
         rip.disc_number = s.disc_number;
         rip.disc_total = s.disc_total;
         s.rip = rip;
+
+        if already_count > 0 {
+            tracing::info!(
+                "[Rip] Reanudando ripeo en '{}' desde pista {:02} ({}/{} pistas ya presentes en NFS)",
+                dest_dir.display(),
+                first_t,
+                already_count,
+                tracks.len()
+            );
+        }
 
         let snap = RipJobSnapshot {
             tracks,
@@ -814,6 +945,9 @@ pub async fn start_rip_job(
             dest_dir,
             total_sectors,
             drive_offset_samples,
+            start_idx,
+            skip_tracks,
+            already_done_sectors,
         };
         (snap, flag, first_t)
     };
@@ -885,6 +1019,9 @@ async fn run_rip_pipeline(
     let total_tracks = spool_tracks.len();
     let total_disc_sectors = job.total_sectors.max(1);
     let job_offset_samples = job.drive_offset_samples;
+    let spool_start_idx = job.start_idx;
+    let spool_skip_tracks = job.skip_tracks.clone();
+    let spool_initial_bytes = job.already_done_sectors * (CDDA_SECTOR_BYTES as u64);
     let spool_state = state_ref.clone();
     let spool_cancel = cancel_flag.clone();
     let spool_uploading = uploading_flag.clone();
@@ -895,9 +1032,14 @@ async fn run_rip_pipeline(
     let spool_handle = tokio::task::spawn_blocking(move || {
         let mut buf = vec![0u8; BATCH_SECTORS * CDDA_SECTOR_BYTES];
         let zero_chunk = [0u8; 4096];
-        let mut total_bytes_read: u64 = 0;
+        let mut total_bytes_read: u64 = spool_initial_bytes;
 
-        for (idx, trk) in spool_tracks.into_iter().enumerate() {
+        for (stream_idx, (idx, trk)) in spool_tracks
+            .into_iter()
+            .enumerate()
+            .skip(spool_start_idx)
+            .enumerate()
+        {
             if spool_cancel.load(Ordering::SeqCst) {
                 return;
             }
@@ -906,7 +1048,34 @@ async fn run_rip_pipeline(
                 continue;
             }
             let expected_pcm_bytes = track_sectors * (CDDA_SECTOR_BYTES as u64);
-            let plan = plan_track_offset(idx, total_tracks, expected_pcm_bytes, job_offset_samples);
+            let plan = plan_track_offset_in_stream(
+                stream_idx,
+                idx,
+                total_tracks,
+                expected_pcm_bytes,
+                job_offset_samples,
+            );
+
+            // If this mid-disc track already exists on NFS (e.g. retrying a failed earlier track),
+            // drain its exact stream bytes sequentially to keep single-pass alignment without re-uploading.
+            if spool_skip_tracks.contains(&trk.track) {
+                let mut to_drain = plan.discard_before + plan.read_from_stream;
+                while to_drain > 0 {
+                    if spool_cancel.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let want = to_drain.min(buf.len() as u64) as i32;
+                    let got = unsafe { cdda_ffi::cdda_rip_read(buf.as_mut_ptr(), want, 500) };
+                    if got == -2 {
+                        continue;
+                    }
+                    if got <= 0 {
+                        return;
+                    }
+                    to_drain -= got as u64;
+                }
+                continue;
+            }
 
             rt_handle.block_on(async {
                 let mut s = spool_state.write().await;
@@ -1172,9 +1341,28 @@ async fn run_rip_pipeline(
     let mut ar_min_conf: u32 = 0;
     let mut ar_last_ver = String::new();
     let mut ar_last_pressing_offset: i32 = 0;
-    let mut completed_ok_tracks: i32 = 0;
+    let mut completed_ok_tracks: i32 = job.skip_tracks.len() as i32;
     let mut failed_tracks: Vec<(i32, String)> = Vec::new();
-    let mut rip_log_entries: Vec<RipLogEntry> = Vec::new();
+    let mut rip_log_entries: Vec<RipLogEntry> = job
+        .tracks
+        .iter()
+        .filter(|t| job.skip_tracks.contains(&t.track))
+        .map(|t| RipLogEntry {
+            track_num: t.track,
+            title: t.title.clone(),
+            filename: format_track_filename(t.track, &t.title),
+            status: "existing (skipped on resume)".to_string(),
+            flac_bytes: 0,
+            pcm_sha256: String::new(),
+            flac_md5: String::new(),
+            ar_v1: String::new(),
+            ar_v2: String::new(),
+            ar_confidence: 0,
+            ar_offset_mode: String::new(),
+            ar_pressing_offset: 0,
+            error: None,
+        })
+        .collect();
 
     while let Some(msg) = spool_rx.recv().await {
         if cancel_flag.load(Ordering::SeqCst) {
@@ -1954,5 +2142,38 @@ mod tests {
             assert!(path.exists());
         }
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn resume_detect_existing_tracks_and_resumed_offset_plan() {
+        let dir = std::env::temp_dir().join(format!(
+            "cdplayer_resume_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let tracks = vec![
+            TrackInfo { track: 1, title: "Uno".into(), artist: "Art".into(), start_lba: 0, start_sec: 0.0, total_sectors: 100, duration: 180, formatted_duration: "03:00".into() },
+            TrackInfo { track: 2, title: "Dos".into(), artist: "Art".into(), start_lba: 100, start_sec: 180.0, total_sectors: 100, duration: 180, formatted_duration: "03:00".into() },
+            TrackInfo { track: 3, title: "Tres".into(), artist: "Art".into(), start_lba: 200, start_sec: 360.0, total_sectors: 100, duration: 180, formatted_duration: "03:00".into() },
+        ];
+        let mut valid_flac = b"fLaC".to_vec();
+        valid_flac.resize(5000, 0xAB);
+        // Track 1: new Jellyfin naming; Track 2: truncated/invalid; Track 3: legacy naming
+        std::fs::write(dir.join("01 - Uno.flac"), &valid_flac).expect("write t1");
+        std::fs::write(dir.join("02 - Dos.flac"), b"fLaCshort").expect("write t2");
+        std::fs::write(dir.join("03.Tres.flac"), &valid_flac).expect("write t3");
+
+        let existing = detect_existing_tracks(&dir, &tracks);
+        assert_eq!(existing, vec![1, 3]);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Resumed stream starting at track index 2 (stream_idx=0, track_idx=2 of 3) with +103 offset
+        let len = 2352u64 * 10;
+        let p = plan_track_offset_in_stream(0, 2, 3, len, 103);
+        assert_eq!(p.discard_before, 103 * 4);
+        assert_eq!(p.append_zeros, 103 * 4);
+        assert_eq!(p.read_from_stream + p.append_zeros, len);
     }
 }

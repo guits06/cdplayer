@@ -5,7 +5,7 @@ Sistema de transmisión de audio de baja latencia y alta fidelidad desde PCs Lin
 ## Componentes
 
 - `pc_send/pc_protocol.h`: Cabecera compartida del protocolo (`PC_HDR_SIZE = 24`, magia `"PCAU"`, versión `1`), perfiles de códec y utilidades little-endian.
-- `pc_audio_engine.c`, `pc_audio_engine.h`, `src/pc_audio_ffi.rs`: Motor receptor nativo C11 compilado dentro de `cdplayer`. Abre `hw:AUDIO,0` directamente en `S32_LE` a la frecuencia exacta entrante (`44100`, `48000`, `88200` o `96000 Hz`), con fallback `plughw:AUDIO -> stream_vol -> plughw:Headphones -> default`, compensación de drift y escalado/mute L/R de 64 bits (bit-perfect al `100%` sin mute).
+- `pc_audio_engine.c`, `pc_audio_engine.h`, `src/pc_audio_ffi.rs`: Motor receptor nativo C11 compilado dentro de `cdplayer` con kernels AArch64 NEON (`native/arm64/pcm_s24_aarch64.S`, `pcm_s16_aarch64.S`, `gain_q31_aarch64.S`). Abre `hw:AUDIO,0` directamente en `S32_LE` a la frecuencia exacta entrante (`44100`, `48000`, `88200` o `96000 Hz`), con fallback `plughw:AUDIO -> stream_vol -> plughw:Headphones -> default`, compensación de drift y bypass bit-perfect estricto al `100%` sin mute (o atenuación Q31 `sqdmulh` L/R en caso contrario).
 - `src/pc_audio.rs`: Servidor de control TCP y discovery UDP en puerto `4010` + compatibilidad manual legacy UDP `3000`/`3001`.
 - `pc_send/pc_sender_linux.c`: Emisor daemon para Linux (`install_linux.sh`, `cdplayer-sender.service`).
 - `pc_send/pc_sender_windows.c`: Emisor daemon para Windows (`build_windows.bat`, `install_windows.bat`).

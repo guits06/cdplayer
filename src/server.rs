@@ -1262,10 +1262,28 @@ async fn apply_rip_metadata_params(
 
 async fn handle_get_rip_draft(State(ctx): State<AppContext>) -> Response {
     let editor_url = ripper::detect_local_editor_url();
+    let (dest, tracks_for_scan) = {
+        let s = ctx.state.read().await;
+        let dest = ripper::compute_dest_dir(&s.album_artist, &s.album_title, s.disc_number, s.disc_total);
+        (dest, s.tracks.clone())
+    };
+    let dest_scan = dest.clone();
+    let tracks_scan = tracks_for_scan.clone();
+    let existing_tracks = tokio::task::spawn_blocking(move || {
+        ripper::detect_existing_tracks(&dest_scan, &tracks_scan)
+    })
+    .await
+    .unwrap_or_default();
+    let existing_set: std::collections::HashSet<i32> = existing_tracks.iter().copied().collect();
+    let resume_from_track = tracks_for_scan
+        .iter()
+        .find(|t| !existing_set.contains(&t.track))
+        .map(|t| t.track)
+        .unwrap_or(0);
+
     let payload = {
         let s = ctx.state.read().await;
         let toc = ripper::build_toc_param(&s.toc_offsets, s.toc_leadout);
-        let dest = ripper::compute_dest_dir(&s.album_artist, &s.album_title, s.disc_number, s.disc_total);
         let mut rip = s.rip.clone();
         rip.editor_url = editor_url.clone();
         rip.album_year = s.album_year.clone();
@@ -1285,6 +1303,8 @@ async fn handle_get_rip_draft(State(ctx): State<AppContext>) -> Response {
             "toc": toc,
             "editor_url": editor_url,
             "dest_preview": dest.display().to_string(),
+            "existing_tracks": existing_tracks,
+            "resume_from_track": resume_from_track,
             "rip": rip,
         })
     };
@@ -1462,8 +1482,21 @@ async fn handle_post_rip_start(State(ctx): State<AppContext>, req: Request) -> R
     if !params.is_empty() {
         apply_rip_metadata_params(&ctx, &params).await;
     }
+    let overwrite = params
+        .get("overwrite")
+        .and_then(|v| {
+            v.as_bool()
+                .or_else(|| v.as_str().map(|s| matches!(s, "1" | "true" | "yes")))
+        })
+        .unwrap_or(false);
 
-    match ripper::start_rip_job(ctx.state.clone(), ctx.bluetooth.clone(), ctx.lyrics.clone()).await
+    match ripper::start_rip_job(
+        ctx.state.clone(),
+        ctx.bluetooth.clone(),
+        ctx.lyrics.clone(),
+        overwrite,
+    )
+    .await
     {
         Ok(()) => get_snapshot(&ctx).await,
         Err(err) => {

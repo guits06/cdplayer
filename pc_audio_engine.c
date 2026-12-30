@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "pc_audio_engine.h"
 #include "pc_protocol.h"
+#include "native/common/dsp_kernels.h"
 
 #include <alsa/asoundlib.h>
 #include <arpa/inet.h>
@@ -368,10 +369,10 @@ static void* udp_rx_thread_func(void* arg) {
                 const uint8_t* payload = buf + PC_HDR_SIZE;
                 size_t decoded_frames = 0;
                 if (pfmt == PC_FMT_PCM24_LE && payload_len >= (uint16_t)(frames * 6U)) {
-                    pc_unpack_pcm24_to_s32(payload, frames, decode_buf);
+                    dsp_pcm24le_to_s32(payload, decode_buf, frames * 2U);
                     decoded_frames = frames;
                 } else if (pfmt == PC_FMT_PCM16_LE && payload_len >= (uint16_t)(frames * 4U)) {
-                    pc_unpack_pcm16_to_s32(payload, frames, decode_buf);
+                    dsp_s16_to_s32((const int16_t*)payload, decode_buf, frames * 2U);
                     decoded_frames = frames;
                 } else if (pfmt == PC_FMT_ADPCM4) {
                     decoded_frames = pc_decode_adpcm4_to_s32(payload, payload_len, frames, decode_buf);
@@ -389,11 +390,7 @@ static void* udp_rx_thread_func(void* arg) {
                             if (bridge > PC_MAX_FRAME_BATCH) bridge = PC_MAX_FRAME_BATCH;
                             int32_t next_l = decode_buf[0];
                             int32_t next_r = decode_buf[1];
-                            for (size_t bi = 0; bi < bridge; bi++) {
-                                double t = (double)(bi + 1U) / (double)(bridge + 1U);
-                                plc_buf[bi * 2U + 0U] = (int32_t)((double)prev_rx_l + ((double)next_l - (double)prev_rx_l) * t);
-                                plc_buf[bi * 2U + 1U] = (int32_t)((double)prev_rx_r + ((double)next_r - (double)prev_rx_r) * t);
-                            }
+                            dsp_plc_bridge_s32(plc_buf, bridge, prev_rx_l, prev_rx_r, next_l, next_r);
                             (void)ring_write_s32(&g_pc.ring, plc_buf, bridge);
                         }
                     }
@@ -416,12 +413,7 @@ static void* udp_rx_thread_func(void* arg) {
             size_t frames = pay_len / 6U;
             if (frames > 0 && frames <= PC_MAX_FRAME_BATCH && (pay_len % 6U) == 0) {
                 const uint8_t* p = buf + 12U;
-                for (size_t i = 0; i < frames * 2U; i++) {
-                    uint32_t u = ((uint32_t)p[i * 3U + 0U] << 24) |
-                                 ((uint32_t)p[i * 3U + 1U] << 16) |
-                                 ((uint32_t)p[i * 3U + 2U] << 8);
-                    decode_buf[i] = (int32_t)u;
-                }
+                dsp_pcm24be_to_s32(p, decode_buf, frames * 2U);
                 atomic_store_explicit(&g_pc.incoming_rate, 48000U, memory_order_release);
                 (void)ring_write_s32(&g_pc.ring, decode_buf, frames);
                 atomic_store_explicit(&g_pc.has_audio, true, memory_order_release);
@@ -565,11 +557,7 @@ static void* alsa_tx_thread_func(void* arg) {
                 fflush(stderr);
             }
             /* Graceful fade-out to prevent click on genuine underrun */
-            for (size_t i = 0; i < chunk_frames; i++) {
-                float g = 1.0f - ((float)i / (float)chunk_frames);
-                frame_buf[i * 2U + 0U] = (int32_t)((float)last_l * g);
-                frame_buf[i * 2U + 1U] = (int32_t)((float)last_r * g);
-            }
+            dsp_fade_out_const_s32(frame_buf, chunk_frames, last_l, last_r);
             last_l = 0;
             last_r = 0;
             primed = false;
@@ -585,11 +573,7 @@ static void* alsa_tx_thread_func(void* arg) {
             if (need_fade_in) {
                 size_t fade_n = open_rate / 500U; /* ~2 ms */
                 if (fade_n > got) fade_n = got;
-                for (size_t i = 0; i < fade_n; i++) {
-                    float g = (float)(i + 1U) / (float)fade_n;
-                    frame_buf[i * 2U + 0U] = (int32_t)((float)frame_buf[i * 2U + 0U] * g);
-                    frame_buf[i * 2U + 1U] = (int32_t)((float)frame_buf[i * 2U + 1U] * g);
-                }
+                dsp_fade_in_s32(frame_buf, fade_n);
                 need_fade_in = false;
             }
 
@@ -627,15 +611,8 @@ static void* alsa_tx_thread_func(void* arg) {
         bool ml = atomic_load_explicit(&g_pc.mute_l, memory_order_relaxed);
         bool mr = atomic_load_explicit(&g_pc.mute_r, memory_order_relaxed);
 
-        if (vl < 100 || vr < 100 || ml || mr) {
-            for (size_t i = 0; i < got; i++) {
-                int32_t sl = frame_buf[i * 2U + 0U];
-                int32_t sr = frame_buf[i * 2U + 1U];
-                sl = (ml || vl <= 0) ? 0 : (vl >= 100 ? sl : (int32_t)(((int64_t)sl * vl) / 100));
-                sr = (mr || vr <= 0) ? 0 : (vr >= 100 ? sr : (int32_t)(((int64_t)sr * vr) / 100));
-                frame_buf[i * 2U + 0U] = sl;
-                frame_buf[i * 2U + 1U] = sr;
-            }
+        if (!(vl == 100 && vr == 100 && !ml && !mr)) {
+            dsp_gain_s32_stereo_q31(frame_buf, got, dsp_vol_to_q31(vl, ml), dsp_vol_to_q31(vr, mr));
         }
 
         snd_pcm_uframes_t offset = 0;

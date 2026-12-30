@@ -15,8 +15,10 @@
 #include <alsa/asoundlib.h>
 #include <glob.h>
 #include <limits.h>
+#include <sched.h>
 
 #include "cdda_engine.h"
+#include "native/common/dsp_kernels.h"
 
 // Ring Buffer: 7500 sectors * 2352 bytes = 17,640,000 bytes (~100 seconds of audio)
 #define RING_BUF_BYTES (RING_BUFFER_SECTORS * CD_FRAME_SIZE)
@@ -876,8 +878,25 @@ static int open_and_configure_cdda_pcm(
     return 0;
 }
 
+// Real-time priority for the ALSA feeder thread only (the optical reader stays SCHED_OTHER so
+// SCSI waits never starve the system). Needs LimitRTPRIO>=40 (cdplayer.service sets 99); failure is harmless.
+#define CDDA_PLAYER_RT_PRIO 40
+static void try_set_player_rt_priority(void) {
+    struct sched_param sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.sched_priority = CDDA_PLAYER_RT_PRIO;
+    int rc = pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
+    if (rc != 0) {
+        fprintf(stderr, "[cdda_engine] SCHED_FIFO no disponible para el hilo de reproducción (%s); usando prioridad normal\n", strerror(rc));
+    } else {
+        fprintf(stderr, "[cdda_engine] Hilo de reproducción en SCHED_FIFO prio %d\n", CDDA_PLAYER_RT_PRIO);
+    }
+    fflush(stderr);
+}
+
 static void* player_thread_func(void* arg) {
     (void)arg;
+    try_set_player_rt_priority();
     snd_pcm_t* pcm = NULL;
     bool need_s32 = false;
     int err = 0;
@@ -1011,21 +1030,13 @@ static void* player_thread_func(void* arg) {
         const int16_t* src16 = (const int16_t*)read_buf;
 
         if (need_s32) {
-            if (vl >= 100 && vr >= 100 && !ml && !mr) {
-                // PURE BIT-PERFECT: exact MSB alignment of original 16-bit frames into 32-bit container
-                for (size_t i = 0; i < frames * 2; i++) {
-                    s32_buf[i] = ((int32_t)src16[i]) << 16;
-                }
-            } else {
-                for (size_t f = 0; f < frames; f++) {
-                    int32_t sl = (ml || vl <= 0) ? 0 : (vl >= 100 ? (int32_t)src16[2 * f] : (int32_t)(((int64_t)src16[2 * f] * vl) / 100));
-                    int32_t sr = (mr || vr <= 0) ? 0 : (vr >= 100 ? (int32_t)src16[2 * f + 1] : (int32_t)(((int64_t)src16[2 * f + 1] * vr) / 100));
-                    s32_buf[2 * f] = sl << 16;
-                    s32_buf[2 * f + 1] = sr << 16;
-                }
+            // PURE BIT-PERFECT: exact MSB alignment of original 16-bit frames into 32-bit container
+            dsp_s16_to_s32(src16, s32_buf, frames * 2);
+            if (!(vl == 100 && vr == 100 && !ml && !mr)) {
+                dsp_gain_s32_stereo_q31(s32_buf, frames, dsp_vol_to_q31(vl, ml), dsp_vol_to_q31(vr, mr));
             }
         } else {
-            if (vl < 100 || vr < 100 || ml || mr) {
+            if (!(vl == 100 && vr == 100 && !ml && !mr)) {
                 int16_t* dst16 = (int16_t*)read_buf;
                 for (size_t f = 0; f < frames; f++) {
                     int32_t sl = (ml || vl <= 0) ? 0 : (vl >= 100 ? (int32_t)src16[2 * f] : (int32_t)(((int64_t)src16[2 * f] * vl) / 100));
