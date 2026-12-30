@@ -15,7 +15,6 @@
 #include <alsa/asoundlib.h>
 #include <glob.h>
 #include <limits.h>
-#include <sched.h>
 
 #include "cdda_engine.h"
 #include "native/common/dsp_kernels.h"
@@ -878,25 +877,8 @@ static int open_and_configure_cdda_pcm(
     return 0;
 }
 
-// Real-time priority for the ALSA feeder thread only (the optical reader stays SCHED_OTHER so
-// SCSI waits never starve the system). Needs LimitRTPRIO>=40 (cdplayer.service sets 99); failure is harmless.
-#define CDDA_PLAYER_RT_PRIO 40
-static void try_set_player_rt_priority(void) {
-    struct sched_param sp;
-    memset(&sp, 0, sizeof(sp));
-    sp.sched_priority = CDDA_PLAYER_RT_PRIO;
-    int rc = pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
-    if (rc != 0) {
-        fprintf(stderr, "[cdda_engine] SCHED_FIFO no disponible para el hilo de reproducción (%s); usando prioridad normal\n", strerror(rc));
-    } else {
-        fprintf(stderr, "[cdda_engine] Hilo de reproducción en SCHED_FIFO prio %d\n", CDDA_PLAYER_RT_PRIO);
-    }
-    fflush(stderr);
-}
-
 static void* player_thread_func(void* arg) {
     (void)arg;
-    try_set_player_rt_priority();
     snd_pcm_t* pcm = NULL;
     bool need_s32 = false;
     int err = 0;
